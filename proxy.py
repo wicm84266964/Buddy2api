@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import time
+import uuid
 from typing import AsyncGenerator, Optional
 
 import httpx
@@ -90,6 +91,14 @@ TOOL_STALL_RETRY = (
 TOOL_STALL_FAIL_STREAM = (
     os.environ.get("CB_GATEWAY_TOOL_STALL_FAIL_STREAM", "0").strip().lower()
     in {"1", "true", "yes", "on"}
+)
+# Buffering a tool-loop stream to inspect it for a stall costs the client all
+# of TTFB: the whole answer is generated before the first SSE byte. Default
+# keeps upstream behaviour; set 0 for true streaming (stall is still logged
+# and CB_GATEWAY_TOOL_STALL_FAIL_STREAM still applies).
+TOOL_STALL_BUFFER_STREAM = (
+    os.environ.get("CB_GATEWAY_TOOL_STALL_BUFFER_STREAM", "1").strip().lower()
+    not in {"0", "false", "no", "off"}
 )
 
 _STALL_POSITIVE_MARKERS = (
@@ -991,6 +1000,9 @@ async def _json_chat_with_stall_retry(
 ) -> tuple:
     tried_ids: set[int] = set()
     last_error = None
+    conversation_id = (
+        api_key_info.get("_conversation_id") if isinstance(api_key_info, dict) else ""
+    )
 
     attempt = 0
     while attempt < _failover_cap():
@@ -1005,6 +1017,8 @@ async def _json_chat_with_stall_retry(
 
         tried_ids.add(account["id"])
         headers = await auth_manager.get_valid_headers(account)
+        if headers and conversation_id:
+            headers["X-Conversation-ID"] = conversation_id
         if not headers:
             auth_manager.mark_account_failure(account["id"], 401)
             attempt += 1
@@ -1104,6 +1118,41 @@ async def _stream_collected_with_stall_retry(
         yield chunk
 
 
+def _session_conversation_id(payload: dict) -> str:
+    """Derive a stable conversation id so the upstream prompt cache survives turns.
+
+    Upstream keys its prompt cache by X-Conversation-ID. A fresh random id per
+    request makes every turn a cold cache miss. Prefer the client's
+    prompt_cache_key; otherwise key on the first system and first user message,
+    which stay identical while the conversation grows.
+    """
+    if not isinstance(payload, dict):
+        return ""
+    seed = str(payload.get("prompt_cache_key") or "").strip()
+    if not seed:
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return ""
+        system_text, first_user = "", ""
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            content = _content_to_text(message.get("content"))
+            if not isinstance(content, str) or not content:
+                continue
+            if role in ("system", "developer") and not system_text:
+                system_text = content
+            elif role == "user" and not first_user:
+                first_user = content
+            if system_text and first_user:
+                break
+        seed = system_text + "\x00" + first_user
+        if not seed.strip("\x00").strip():
+            return ""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "buddy2api:" + seed))
+
+
 async def proxy_chat_completions(
     payload: dict,
     api_key_info: Optional[dict] = None,
@@ -1120,12 +1169,15 @@ async def proxy_chat_completions(
     """
     client_wants_stream = bool(payload.get("stream"))
     body = build_backend_body(payload)
+    conversation_id = _session_conversation_id(payload)
+    if conversation_id and isinstance(api_key_info, dict):
+        api_key_info = {**api_key_info, "_conversation_id": conversation_id}
     if log_model is None and isinstance(api_key_info, dict):
         log_model = api_key_info.get("_log_model")
     model_name = log_model if log_model is not None else payload.get("model", "auto")
 
     if client_wants_stream:
-        if TOOL_STALL_RETRY and _request_has_tool_loop(body):
+        if TOOL_STALL_BUFFER_STREAM and TOOL_STALL_RETRY and _request_has_tool_loop(body):
             return (
                 "stream",
                 _stream_collected_with_stall_retry(body, api_key_info, model_name, provider),
@@ -1193,6 +1245,9 @@ async def _stream_upstream(
 ) -> AsyncGenerator[bytes, None]:
     """Stream upstream SSE with pre-output account failover and backoff."""
     tried_ids: set[int] = set()
+    conversation_id = (
+        api_key_info.get("_conversation_id") if isinstance(api_key_info, dict) else ""
+    )
     last_error = b"No available accounts"
     last_error_event: dict | None = None
     last_status = 503
@@ -1231,6 +1286,8 @@ async def _stream_upstream(
         last_account = account
         tried_ids.add(account["id"])
         headers = await auth_manager.get_valid_headers(account)
+        if headers and conversation_id:
+            headers["X-Conversation-ID"] = conversation_id
         if not headers:
             auth_manager.mark_account_failure(account["id"], 401)
             last_error = b"Account credentials are invalid"
