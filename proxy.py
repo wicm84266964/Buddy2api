@@ -163,11 +163,25 @@ def _is_retryable_status(status: int) -> bool:
     return status in RETRYABLE_STATUS_CODES or status in {401, 403}
 
 
-def _apply_account_rule(account_id: int, status: int, detail):
-    """Apply a Tencent envelope decision. None means the HTTP status path stays."""
+def _context_account_rule(status: int, detail, body: dict):
+    from context_budget import is_context_rejection
+    from router import estimate_prompt_tokens
+
+    if is_context_rejection(status, detail, prompt_tokens=estimate_prompt_tokens(body)):
+        return ("stop", 400, {"error": {
+            "message": "The request exceeds the upstream context limit.",
+            "type": "invalid_request_error", "code": "context_length_exceeded",
+        }}, FAILURE_UPSTREAM_HTTP)
+    return None
+
+
+def _apply_account_rule(account_id: int, status: int, detail, body: dict | None = None):
+    """Apply a request or account decision before falling back to HTTP status."""
     ruled = workbuddy_outbound.account_rule(status, detail)
-    if ruled is None:
+    if status in (429, 503) and ruled and ruled[3] == "context_length_exceeded":
         return None
+    if ruled is None:
+        return _context_account_rule(status, detail, body) if body is not None else None
     action, client_status, client_detail, failure = ruled
     if action == "expire":
         auth_manager.mark_account_failure(account_id, 401)
@@ -504,6 +518,8 @@ def _safe_err(raw: bytes, status: int) -> dict:
     error = detail.get("error")
     if isinstance(error, dict):
         merged = dict(error)
+        if status in (429, 503) and merged.get("code") == "context_length_exceeded":
+            merged["code"] = failure
         merged.setdefault("type", "upstream_error")
         merged.setdefault("code", failure)
         if not str(merged.get("message") or "").strip():
@@ -521,10 +537,69 @@ def _err_sse_event(raw: bytes, status: int, failure: str | None = None) -> bytes
             "message": msg,
             "type": "upstream_error",
             "code": failure or str(status),
+            "status": status,
         }
     })
     event = f"data: {payload}\n\ndata: [DONE]\n\n"
     return event.encode("utf-8")
+
+
+def _wire_status(obj):
+    error = obj.get("error") if isinstance(obj, dict) else None
+    for node in (error, obj):
+        if isinstance(node, dict):
+            for key in ("status", "code"):
+                value = str(node.get(key))
+                if value in ("429", "503"):
+                    return int(value)
+    return 502
+
+
+def _wire_error(obj):
+    # WorkBuddy sometimes sends a bare Tencent envelope instead of SSE.
+    if isinstance(obj, dict) and not obj.get("choices"):
+        if obj.get("message") or obj.get("msg"):
+            from context_budget import is_context_rejection
+            if is_context_rejection(200, obj, prompt_tokens=0):
+                return True
+        return obj.get("error") is not None or any(
+            obj.get(key) not in (None, 0, "0", "") for key in ("code", "errCode", "error_code")
+        )
+    return False
+
+
+async def _response_bytes(response):
+    # Sniff only the first non-empty bytes, never a continuation of SSE.
+    raw = bytearray()
+    sse = False
+    async for chunk in response.aiter_bytes():
+        if not raw and chunk.strip():
+            sse = sse or not chunk.lstrip().startswith(b"{")
+        if sse:
+            yield chunk
+        elif raw or chunk.strip():
+            raw.extend(chunk)
+            if len(raw) > _MAX_SSE_EVENT_BYTES:
+                yield bytes(raw)
+                return
+    if raw:
+        try:
+            yield _json_sse_event(json.loads(raw))
+        except ValueError:
+            yield bytes(raw)
+
+
+async def _response_lines(response):
+    if not hasattr(response, "aiter_bytes"):
+        async for line in response.aiter_lines():
+            yield line
+        return
+    decoder = _SSEEventDecoder()
+    async for chunk in _response_bytes(response):
+        for data in decoder.feed(chunk):
+            yield "data: " + data.decode("utf-8", "replace")
+    for data in decoder.finish():
+        yield "data: " + data.decode("utf-8", "replace")
 
 
 def _json_sse_event(payload: dict) -> bytes:
@@ -584,7 +659,7 @@ class _ChatStreamObserver:
             self.malformed_data_event = True
             return None
 
-        if "error" in obj and obj["error"] is not None:
+        if _wire_error(obj):
             self.upstream_error = True
             self.upstream_error_event = obj
             return None
@@ -1029,7 +1104,8 @@ async def _json_chat_with_stall_retry(
         result = await _collect_stream(url, headers, body, account, api_key_info, model_name, t0)
         if result[0] == "json":
             # 工具停转：stop+纯文本且未调用工具时，用 tool_choice=required 再打一次。
-            if TOOL_STALL_RETRY:
+            state = (api_key_info or {}).get("_recovery", {})
+            if TOOL_STALL_RETRY and not state.get("spent") and not (api_key_info or {}).get("_context_retried"):
                 choice = (result[1].get("choices") or [{}])[0]
                 message = choice.get("message") or {}
                 if _is_tool_stall(
@@ -1038,24 +1114,32 @@ async def _json_chat_with_stall_retry(
                     bool(message.get("tool_calls")),
                     message.get("content") or "",
                 ):
+                    state["spent"] = True
                     retry_body = {**body, "tool_choice": "required"}
                     retry_t0 = time.time()
                     retry_result = await _collect_stream(
                         url, headers, retry_body, account, api_key_info, model_name, retry_t0
                     )
+                    if retry_result[0] == "error":
+                        status, detail = retry_result[1]
+                        if _context_account_rule(status, detail, body):
+                            return retry_result
+                        if status in (429, 503):
+                            result = retry_result
                     if retry_result[0] == "json":
                         retry_choice = (retry_result[1].get("choices") or [{}])[0]
                         retry_message = retry_choice.get("message") or {}
                         if retry_message.get("tool_calls"):
                             auth_manager.mark_account_success(account["id"])
                             return retry_result
-            auth_manager.mark_account_success(account["id"])
-            return result
+            if result[0] == "json":
+                auth_manager.mark_account_success(account["id"])
+                return result
 
         last_error = result
         err_status = result[1][0]
         detail = result[1][1]
-        ruled = _apply_account_rule(account["id"], err_status, detail)
+        ruled = _apply_account_rule(account["id"], err_status, detail, body)
         if ruled is not None:
             action, client_status, client_detail, failure = ruled
             last_error = ("error", (client_status, client_detail))
@@ -1109,6 +1193,8 @@ async def _stream_collected_with_stall_retry(
     if result[0] == "error":
         status, detail = result[1]
         if isinstance(detail, dict):
+            if status in (429, 503) and isinstance(detail.get("error"), dict):
+                detail = {**detail, "error": {**detail["error"], "status": status}}
             yield _json_sse_event(detail)
             yield b"data: [DONE]\n\n"
         else:
@@ -1319,7 +1405,7 @@ async def _stream_upstream(
                         raw_error = await response.aread()
                         failure, http_msg = _classify_http_status(response.status_code, raw_error)
                         parsed = _safe_err(raw_error, response.status_code)
-                        ruled = _apply_account_rule(account["id"], response.status_code, parsed)
+                        ruled = _apply_account_rule(account["id"], response.status_code, parsed, body)
                         if ruled is not None:
                             action, client_status, client_detail, ruled_failure = ruled
                             message = http_msg
@@ -1385,7 +1471,7 @@ async def _stream_upstream(
                         yield _err_sse_event(last_error, response.status_code, failure)
                         return
 
-                    async for chunk in response.aiter_bytes():
+                    async for chunk in _response_bytes(response):
                         if not chunk:
                             continue
                         for data in decoder.feed(chunk):
@@ -1465,6 +1551,22 @@ async def _stream_upstream(
 
         eof_error = observer.eof_error()
         if eof_error:
+            upstream_detail = observer.upstream_error_event
+            wire_status = _wire_status(upstream_detail)
+            if wire_status in (429, 503) and isinstance(upstream_detail.get("error"), dict):
+                upstream_detail["error"]["status"] = wire_status
+            ruled = workbuddy_outbound.account_rule(wire_status, upstream_detail)
+            if ruled is None and upstream_detail is not None:
+                ruled = _context_account_rule(wire_status, upstream_detail, body)
+            if ruled is not None and ruled[0] == "stop":
+                _, status, detail, failure = ruled
+                _log_request(
+                    api_key_info, account, model_name, True,
+                    0, 0, 0, 0, failure, status, _failure_log_message(failure, eof_error), t0,
+                )
+                yield _json_sse_event(detail)
+                yield b"data: [DONE]\n\n"
+                return
             failure = _classify_stream_eof(observer, eof_error)
             last_error = (
                 json.dumps(observer.upstream_error_event, ensure_ascii=False).encode("utf-8")
@@ -1472,9 +1574,9 @@ async def _stream_upstream(
                 else eof_error.encode("utf-8")
             )
             last_error_event = observer.upstream_error_event
-            last_status = 502
+            last_status = wire_status
             last_failure = failure
-            auth_manager.mark_account_failure(account["id"], 502)
+            auth_manager.mark_account_failure(account["id"], wire_status)
             if not output_started and attempt < _failover_cap() - 1:
                 pending_retry_log = {
                     "account": account,
@@ -1482,7 +1584,7 @@ async def _stream_upstream(
                     "completion_tokens": observer.usage.get("completion_tokens", 0),
                     "total_tokens": observer.usage.get("total_tokens", 0),
                     "credit": observer.usage.get("credit", 0),
-                    "status": 502,
+                    "status": wire_status,
                     "failure": failure,
                     "message": _failure_log_message(failure, eof_error),
                     "started": t0,
@@ -1496,13 +1598,13 @@ async def _stream_upstream(
                 observer.usage.get("completion_tokens", 0),
                 observer.usage.get("total_tokens", 0),
                 observer.usage.get("credit", 0),
-                failure, 502, _failure_log_message(failure, eof_error), t0,
+                failure, wire_status, _failure_log_message(failure, eof_error), t0,
             )
             if observer.upstream_error_event is not None:
                 yield _json_sse_event(observer.upstream_error_event)
                 yield b"data: [DONE]\n\n"
             else:
-                yield _err_sse_event(eof_error.encode("utf-8"), 502, failure)
+                yield _err_sse_event(eof_error.encode("utf-8"), wire_status, failure)
             return
 
         missing_choices = observer.missing_finish_choices()
@@ -1603,7 +1705,7 @@ async def _collect_stream(
                     detail = _safe_err(raw, r.status_code)
                     return ("error", (r.status_code, detail))
 
-                async for line in r.aiter_lines():
+                async for line in _response_lines(r):
                     line = line.strip()
                     if not line or not line.startswith("data:"):
                         continue
@@ -1615,6 +1717,10 @@ async def _collect_stream(
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if _wire_error(chunk):
+                        return ("error", (_wire_status(chunk), chunk))
                     model = chunk.get("model") or model
                     if chunk.get("usage"):
                         usage = chunk["usage"]

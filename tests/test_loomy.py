@@ -31,18 +31,18 @@ def test_trimmed_history_does_not_forward_standalone_thinking(monkeypatch, strea
     payload = {"model": "qwen3.8-flash", "stream": stream, "messages": [
         {"role": "system", "content": "keep"},
         {"role": "user", "content": "old " * 1000},
-        thinking, call, result, answer, refusal, {"role": "user", "content": "continue"},
+        {"role": "user", "content": "continue"}, thinking, call, result, answer, refusal,
     ]}
     original = copy.deepcopy(payload)
     retained = {**payload, "messages": [payload["messages"][0], *payload["messages"][2:]]}
     trimmed, changed = context_budget.trim_to_limit(payload, router.estimate_prompt_tokens(retained))
     assert changed
-    assert trimmed["messages"][1] == thinking
+    assert trimmed["messages"][2] == thinking
     body, raw = chat._body(trimmed)
     assert thinking not in body["messages"]
-    assert body["messages"] == [payload["messages"][0], call, result, answer, refusal, payload["messages"][-1]]
+    assert body["messages"] == [payload["messages"][0], payload["messages"][2], call, result, answer, refusal]
     assert json.loads(raw) == body
-    assert trimmed["messages"][1] == thinking
+    assert trimmed["messages"][2] == thinking
     assert payload == original
 
 

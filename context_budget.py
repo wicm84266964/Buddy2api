@@ -17,18 +17,13 @@ OUTPUT_RESERVE = 8192
 MAX_OUTPUT_RESERVE = 32768
 HUGE_PROMPT_TOKENS = 100_000
 
-_CONTEXT_CODES = {"11115"}
+_CONTEXT_CODES = {"11115", "context_length_exceeded"}
 _HUGE_BODY_CODES = {"11133"}
 _CONTEXT_WORDS = (
-    "context length",
-    "context window",
-    "maximum context",
-    "too long",
-    "token limit",
-    "context_length_exceeded",
-    "上下文",
-    "超出",
-    "过长",
+    "context length exceeded", "context_length_exceeded", "maximum context length",
+    "context window exceeded", "exceeds the context", "prompt is too long",
+    "input too long", "prompt too long", "context too long", "context limit exceeded",
+    "上下文超", "上下文长度超", "上下文过长", "上下文限制", "输入过长", "对话长度超",
 )
 
 
@@ -127,24 +122,25 @@ def is_context_rejection(status: int, detail, *, prompt_tokens: int) -> bool:
     _texts(detail, texts)
     blob = "\n".join(texts)
     lowered = blob.lower()
-    if codes & _CONTEXT_CODES:
-        return True
-    if any(word in lowered for word in _CONTEXT_WORDS):
+    error = detail.get("error") if isinstance(detail, dict) else None
+    if isinstance(error, dict) and error.get("status") in (429, 503, "429", "503"):
+        return False
+    if status in {401, 403, 429, 503} or codes & {"429", "503", "rate_limit_exceeded"}:
+        return False
+    if codes & _CONTEXT_CODES or any(word in lowered for word in _CONTEXT_WORDS):
         return True
     if codes & _HUGE_BODY_CODES and prompt_tokens >= HUGE_PROMPT_TOKENS:
         return True
-    if status in {502, 503} and looks_html(blob) and prompt_tokens >= HUGE_PROMPT_TOKENS:
+    if status == 502 and looks_html(blob) and prompt_tokens >= HUGE_PROMPT_TOKENS:
         return True
     return False
 
 
 def readable_error(channel: str, *, kind: str, trimmed: bool, status: int) -> tuple:
     if kind == "context":
-        message = (
-            f"{channel} 上下文超过可用预算。"
-            + ("已裁掉更早历史后仍然失败。" if trimmed else "没有更早的历史可以裁。")
-            + "请新开一段对话。"
-        )
+        message = f"{channel} 上下文超过可用预算。请缩短输入或新开一段对话。"
+        if trimmed:
+            message = f"{channel} 裁剪历史后仍超过上下文预算。请缩短输入或新开一段对话。"
         return (
             "error",
             (
@@ -320,6 +316,10 @@ def _chunk_has_content(text: str) -> bool:
     for parsed in _sse_payloads(text):
         if "error" in parsed and not parsed.get("choices"):
             continue
+        choices = parsed.get("choices")
+        if choices and all(isinstance(c, dict) and c.get("delta") == {"role": "assistant"}
+                           and not c.get("finish_reason") for c in choices):
+            continue
         return True
     if text and not text.lstrip().startswith("data:") and not looks_html(text):
         return True
@@ -332,20 +332,21 @@ async def dispatch_with_context_policy(provider, channel: str, payload: dict, in
     dispatch, pretrimmed = prepare_dispatch(channel, payload)
     # 复核用的额度必须与本渠道一致(原来写死用 loomy 的额度)
     budget = channel_input_budget(channel)
-    if pretrimmed and budget > 0 and still_over(dispatch, input_limit(payload, budget)):
+    if budget > 0 and still_over(dispatch, input_limit(payload, budget)):
         return readable_error(channel, kind="context", trimmed=True, status=400)
     result = await provider.chat_completions(dispatch, info)
     return await _recover(provider, channel, dispatch, info, result, pretrimmed, router.estimate_prompt_tokens(dispatch))
 
 
 async def _recover(provider, channel: str, payload: dict, info: dict, result: tuple, already_trimmed: bool, prompt_tokens: int) -> tuple:
-    if info.get("_context_retried"):
-        return _finalize(channel, result, already_trimmed, prompt_tokens)
+    if result[0] == "json" and isinstance(result[1], dict) and not result[1].get("choices"):
+        if is_context_rejection(200, result[1], prompt_tokens=prompt_tokens):
+            result = ("error", (400, result[1]))
     if result[0] == "error":
         status, detail = result[1]
         if is_context_rejection(status, detail, prompt_tokens=prompt_tokens):
             return await _retry(provider, channel, payload, info, already_trimmed)
-        if _detail_html(detail):
+        if status not in (429, 503) and _detail_html(detail):
             return readable_error(channel, kind="html", trimmed=False, status=status)
         return result
     if result[0] == "stream":
@@ -356,6 +357,9 @@ async def _recover(provider, channel: str, payload: dict, info: dict, result: tu
 async def _retry(provider, channel: str, payload: dict, info: dict, already_trimmed: bool) -> tuple:
     import router
 
+    state = info.get("_recovery", {})
+    if info.get("_no_context_retry") or info.get("_context_retried") or state.get("spent"):
+        return readable_error(channel, kind="context", trimmed=already_trimmed, status=400)
     trimmed, changed = recovery_payload(payload)
     if not changed:
         return readable_error(channel, kind="context", trimmed=already_trimmed, status=400)
@@ -364,19 +368,9 @@ async def _retry(provider, channel: str, payload: dict, info: dict, already_trim
     _log("retry", channel, before, after)
     nxt = dict(info)
     nxt["_context_retried"] = True
+    state["spent"] = True
     result = await provider.chat_completions(trimmed, nxt)
-    return _finalize(channel, result, True, after)
-
-
-def _finalize(channel: str, result: tuple, trimmed: bool, prompt_tokens: int) -> tuple:
-    if result[0] != "error":
-        return result
-    status, detail = result[1]
-    if is_context_rejection(status, detail, prompt_tokens=prompt_tokens):
-        return readable_error(channel, kind="context", trimmed=trimmed, status=status)
-    if _detail_html(detail):
-        return readable_error(channel, kind="html", trimmed=False, status=status)
-    return result
+    return await _recover(provider, channel, trimmed, nxt, result, True, after)
 
 
 def _guard_stream(provider, channel, payload, info, stream, already_trimmed, prompt_tokens):
@@ -399,9 +393,9 @@ async def _guard_stream_chunks(provider, channel, payload, info, stream, already
                 yield item
             return
         payloads = _sse_payloads(text)
-        if payloads and all("error" in item for item in payloads):
+        if payloads and "error" in payloads[-1]:
             detail = payloads[-1]
-            if is_context_rejection(502, detail, prompt_tokens=prompt_tokens):
+            if is_context_rejection(200, detail, prompt_tokens=prompt_tokens):
                 # Release the rejected response (and its concurrency slot)
                 # before opening the replacement request on the same account.
                 await close_stream(stream)
@@ -413,7 +407,7 @@ async def _guard_stream_chunks(provider, channel, payload, info, stream, already
                 finally:
                     await close_stream(recovery_stream)
                 return
-            if _detail_html(detail):
+            if _detail_html(detail) and not (isinstance(detail.get("error"), dict) and detail["error"].get("status") in (429, 503)):
                 yield _error_sse(readable_error(channel, kind="html", trimmed=False, status=502)[1][1])
                 return
             break
@@ -436,6 +430,7 @@ async def _yield_result_chunks(result: tuple):
         return
     if result[0] == "error":
         yield _error_sse(result[1][1] if isinstance(result[1][1], dict) else {"error": {"message": "上下文超限"}})
+        yield b"data: [DONE]\n\n"
         return
     if result[0] == "json":
         yield _error_sse({"error": {"message": "上游改为了非流式响应", "type": "upstream_error"}})

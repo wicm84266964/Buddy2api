@@ -351,53 +351,30 @@ def _is_system_item(item) -> bool:
     return isinstance(item, dict) and item.get("role") in ("system", "developer")
 
 
-def _is_tool_carrier(item) -> bool:
+def _tool_ids(item):
     if not isinstance(item, dict):
-        return False
-    if item.get("type") in ("function_call", "function_call_output"):
-        return True
-    if item.get("role") == "tool":
-        return True
-    return item.get("role") == "assistant" and bool(item.get("tool_calls"))
-
-
-def _history_segments(items: list) -> list[list]:
-    """Keep a tool call and its results in one segment so trimming cannot split them."""
-    segments = []
-    index = 0
-    while index < len(items):
-        item = items[index]
-        if _is_tool_carrier(item) or (isinstance(item, dict) and item.get("type") == "reasoning"):
-            group = []
-            while index < len(items) and (
-                _is_tool_carrier(items[index])
-                or (isinstance(items[index], dict) and items[index].get("type") == "reasoning")
-            ):
-                group.append(items[index])
-                index += 1
-            segments.append(group)
-            continue
-        segments.append([item])
-        index += 1
-    return segments
+        return set()
+    ids = {item.get("call_id"), item.get("tool_call_id")}
+    ids.update(call.get("id") for call in item.get("tool_calls") or [] if isinstance(call, dict))
+    return ids - {None, ""}
 
 
 def _trim_history(payload: dict, key: str, limit: int) -> list:
-    """Drop oldest history until the whole payload fits, keeping the newest segment."""
-    segments = _history_segments(payload[key])
-    while estimate_prompt_tokens(payload) > limit and len(segments) > 1:
-        drop_at = next(
-            (
-                index
-                for index, segment in enumerate(segments[:-1])
-                if not all(_is_system_item(item) for item in segment)
-            ),
-            None,
-        )
-        if drop_at is None:
-            drop_at = 0
-        segments.pop(drop_at)
-        payload[key] = [item for segment in segments for item in segment]
+    """Only cut at user boundaries; never split a call from its results."""
+    items = payload[key]
+    removed_ids = set()
+    instructions = []
+    for index, item in enumerate(items):
+        if isinstance(item, dict) and item.get("role") == "user" and index > len(instructions):
+            tail = items[index:]
+            if not any(removed_ids & _tool_ids(entry) for entry in tail):
+                payload[key] = instructions + tail
+                if estimate_prompt_tokens(payload) <= limit:
+                    break
+        if _is_system_item(item):
+            instructions.append(item)
+        else:
+            removed_ids.update(_tool_ids(item))
     return payload[key]
 
 
@@ -508,35 +485,30 @@ def _cross_channel_failover_enabled() -> bool:
     ).strip().lower() not in ("0", "false", "no", "off")
 
 
-async def _stream_first_is_error(stream) -> tuple[bool, list, object]:
-    """Peek the first chunk.
+def _error_code(detail):
+    error = detail.get("error") if isinstance(detail, dict) else None
+    return error.get("code") if isinstance(error, dict) else None
 
-    Returns (is_error, [first_chunk], remaining_iterator). A channel that
-    exhausted all its accounts emits a `data: {"error": {...}}` event first;
-    a channel that started producing content never counts as an error.
-    """
+
+async def _peek_stream(stream) -> tuple[bool, dict | None, list, object]:
+    """Peek the first chunk, preserving any structured error for failover."""
     ait = stream.__aiter__()
     try:
         first = await ait.__anext__()
     except StopAsyncIteration:
-        return (True, [], ait)
+        return (True, None, [], ait)
     text = first.decode("utf-8", errors="replace") if isinstance(first, (bytes, bytearray)) else str(first)
-    is_error = False
     for line in text.splitlines():
         raw = line.strip()
         if not raw.startswith("data:"):
             continue
-        data = raw[5:].strip()
-        if not data or data == "[DONE]":
-            continue
         try:
-            parsed = json.loads(data)
+            parsed = json.loads(raw[5:])
         except json.JSONDecodeError:
             continue
         if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
-            is_error = True
-            break
-    return (is_error, [first], ait)
+            return (True, parsed, [first], ait)
+    return (False, None, [first], ait)
 
 
 def _replay(first: list, rest, account: dict | None = None):
@@ -718,10 +690,16 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
     _, base = _namespaced(name)
     if not _cross_channel_failover_enabled():
         bound = BindResult(channel=queue[0][0], inner=base, original=name)
-        result = await _chat_after_bind_no_echo(bound, payload, api_key_info)
+        info = dict(api_key_info or {})
+        if bound.channel in {"workbuddy", "workbuddy-i"}:
+            # The provider owns account selection here, so the context layer
+            # cannot guarantee a retry on the account that rejected the request.
+            info["_no_context_retry"] = True
+        result = await _chat_after_bind_no_echo(bound, payload, info)
         return await echo_original(result, name)
 
     last_error = None
+    api_key_info = {**(api_key_info or {}), "_recovery": {}}
     for channel, account in queue:
         provider = providers.get_provider(channel)
         if provider is None:
@@ -736,7 +714,7 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
                 result = await _chat_after_bind_no_echo(sub, payload, api_key_info)
                 if result[0] == "stream":
                     stream = result[1]
-                    is_error, first, rest = await _stream_first_is_error(stream)
+                    is_error, detail, first, rest = await _peek_stream(stream)
         except Exception as exc:  # a broken hop must not end the walk
             if stream is not None:
                 await _close_stream(stream, account)
@@ -753,27 +731,25 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             auth_manager.note_dispatched_account(account)
             return await echo_original(result, name)
         if kind == "error":
+            if result[1][0] not in (429, 503) and _error_code(result[1][1]) == "context_length_exceeded":
+                return result
             last_error = result
             continue
         if kind == "stream":
             if is_error:
+                if _error_code(detail) == "context_length_exceeded":
+                    return ("stream", _replay(first, rest, account))
                 last_error = ("error", (502, {
                     "error": {"message": f"account '{hop}' failed",
                               "type": "channel_unavailable", "code": "channel_unavailable",
                               "channel": channel}}))
                 # A local queue timeout is a 429, not an upstream outage. Keep
                 # its actionable detail if every candidate is busy.
-                for chunk in first:
-                    text = chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
-                    for line in text.splitlines():
-                        if line.startswith("data:"):
-                            try:
-                                detail = json.loads(line[5:])
-                            except (ValueError, TypeError):
-                                continue
-                            if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
-                                if detail["error"].get("code") == "local_rate_limit":
-                                    last_error = ("error", (429, detail))
+                status = (detail or {}).get("error", {}).get("status")
+                if status in (429, 503):
+                    last_error = ("error", (status, detail))
+                if _error_code(detail) == "local_rate_limit":
+                    last_error = ("error", (429, detail))
                 await _close_stream(rest, account)
                 continue
             auth_manager.note_dispatched_account(account)
@@ -798,6 +774,7 @@ async def _chat_after_bind_no_echo(
                   if isinstance(item, dict) and item.get("id") == inner), None)
     dispatch = clamp_output_tokens(dispatch, model)
     info = dict(api_key_info or {})
+    info.setdefault("_recovery", {})
     info["_log_model"] = bound.original
     info["_resolved_model"] = inner
     info["_bind_channel"] = bound.channel

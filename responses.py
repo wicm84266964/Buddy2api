@@ -401,6 +401,8 @@ def _response_error(error: Optional[dict]) -> Optional[dict]:
     code = str(error.get("code") or "server_error")
     if code == "local_rate_limit" or error.get("type") == "rate_limit_error":
         code = "rate_limit_exceeded"
+    elif code == "context_length_exceeded":
+        code = "invalid_prompt"
     return {
         "code": code if code in _RESPONSE_ERROR_CODES else "server_error",
         "message": str(error.get("message") or "The upstream response failed."),
