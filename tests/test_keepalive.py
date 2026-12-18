@@ -319,6 +319,66 @@ def test_automation_defaults_off(isolated_db):
     assert control_plane.automation_due(datetime(2026, 10, 13, 9, 10), 9) is False
 
 
+def test_automation_due_waits_for_jitter_offset():
+    assert control_plane.automation_due(datetime(2026, 10, 13, 9, 0, 30), 9, 120) is False
+    assert control_plane.automation_due(datetime(2026, 10, 13, 9, 2, 0), 9, 120) is True
+    assert control_plane.automation_due(datetime(2026, 10, 13, 9, 2, 0), 9, 540) is False
+    assert control_plane.automation_due(datetime(2026, 10, 13, 9, 9, 30), 9, 540) is True
+    assert control_plane.automation_due(datetime(2026, 10, 13, 9, 10, 0), 9, 120) is False
+
+
+def test_checkin_jitter_stays_inside_the_due_window():
+    offsets = [control_plane.checkin_jitter_seconds() for _ in range(200)]
+    assert min(offsets) >= 60
+    assert max(offsets) <= 9 * 60
+    assert len(set(offsets)) > 1
+
+
+def test_keepalive_loop_defers_checkin_to_jitter_offset(isolated_db, monkeypatch):
+    moments = [
+        datetime(2026, 10, 13, 9, 0, 5),
+        datetime(2026, 10, 13, 9, 1, 5),
+        datetime(2026, 10, 13, 9, 1, 35),
+        datetime(2026, 10, 13, 9, 2, 35),
+    ]
+
+    class Clock(datetime):
+        current = moments[0]
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    calls = []
+
+    async def fake_checkin(source):
+        calls.append((Clock.current, source))
+
+    pending = moments[1:]
+    stop = asyncio.Event()
+
+    async def fake_wait_for(awaitable, timeout):
+        awaitable.close()
+        if not pending:
+            stop.set()
+            raise asyncio.TimeoutError
+        Clock.current = pending.pop(0)
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(control_plane, "datetime", Clock)
+    monkeypatch.setattr(control_plane.asyncio, "wait_for", fake_wait_for)
+    monkeypatch.setattr(control_plane, "keepalive_enabled", lambda: False)
+    monkeypatch.setattr(control_plane, "auto_checkin_enabled", lambda: True)
+    monkeypatch.setattr(control_plane, "auto_checkin_hour", lambda: 9)
+    monkeypatch.setattr(control_plane, "checkin_jitter_seconds", lambda: 120)
+    monkeypatch.setattr(control_plane, "_run_checkin_safe", fake_checkin)
+
+    asyncio.run(control_plane.keepalive_loop(stop))
+
+    # 9:02:35 才越过 120 秒退避，且当天只领取一次
+    assert calls == [(datetime(2026, 10, 13, 9, 2, 35), "schedule")]
+
+
 def test_one_click_keepalive_also_claims(isolated_db, monkeypatch):
     monkeypatch.setattr(control_plane, "checkin_gap_seconds", lambda: 0)
 

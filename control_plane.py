@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import math
 import os
+import random
 import secrets
 import sys
 import time
@@ -130,9 +131,26 @@ def auto_checkin_hour() -> int:
     return _saved_hour("CB_GATEWAY_AUTO_CHECKIN_HOUR", "auto_checkin_hour", 9)
 
 
-def automation_due(now: datetime, hour: int) -> bool:
-    """Daily jobs fire only near the top of the configured hour."""
-    return now.hour == int(hour) and now.minute < 10
+_AUTOMATION_WINDOW_MINUTES = 10
+# 自动签到至少延后 1 分钟避开整点，最长仍留在触发窗口内
+_CHECKIN_JITTER_MIN_SECONDS = 60
+_CHECKIN_JITTER_MAX_SECONDS = (_AUTOMATION_WINDOW_MINUTES - 1) * 60
+
+
+def checkin_jitter_seconds() -> float:
+    """自动签到的随机退避秒数，避免所有实例挤在整点请求上游。"""
+    return random.uniform(_CHECKIN_JITTER_MIN_SECONDS, _CHECKIN_JITTER_MAX_SECONDS)
+
+
+def automation_due(now: datetime, hour: int, offset_seconds: float = 0) -> bool:
+    """Daily jobs fire only near the top of the configured hour.
+
+    ``offset_seconds`` delays the firing inside that window so instances can
+    spread away from the top of the hour.
+    """
+    if now.hour != int(hour) or now.minute >= _AUTOMATION_WINDOW_MINUTES:
+        return False
+    return now.minute * 60 + now.second >= offset_seconds
 
 
 def seconds_until_hour(hour: int, now: datetime | None = None) -> float:
@@ -1100,10 +1118,13 @@ async def keepalive_loop(stop: asyncio.Event) -> None:
     """Idle until a saved automation hour. Nothing runs unless that switch is on."""
     db.init_db()
     fired: set[str] = set()
+    # 每个签到时段的随机退避秒数；同一时段只摇一次，避免每轮轮询都重摇
+    checkin_offsets: dict[str, float] = {}
     while not stop.is_set():
         now = datetime.now()
         today = now.date().isoformat()
         fired = {item for item in fired if item.startswith(today)}
+        checkin_offsets = {key: value for key, value in checkin_offsets.items() if key.startswith(today)}
         if keepalive_enabled() and automation_due(now, keepalive_hour()):
             slot = f"{today}:keepalive:{keepalive_hour()}"
             if slot not in fired:
@@ -1111,7 +1132,9 @@ async def keepalive_loop(stop: asyncio.Event) -> None:
                 await _run_keepalive_safe("schedule")
         if auto_checkin_enabled() and automation_due(now, auto_checkin_hour()):
             slot = f"{today}:checkin:{auto_checkin_hour()}"
-            if slot not in fired:
+            if slot not in checkin_offsets:
+                checkin_offsets[slot] = checkin_jitter_seconds()
+            if slot not in fired and automation_due(now, auto_checkin_hour(), checkin_offsets[slot]):
                 fired.add(slot)
                 await _run_checkin_safe("schedule")
         try:
