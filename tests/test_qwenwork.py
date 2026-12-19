@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import time
 from pathlib import Path
 
@@ -106,6 +107,273 @@ def test_stream_closes_after_upstream_error(monkeypatch):
 
     asyncio.run(run())
     assert closed == ["response", "client"]
+
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stage", ["limit", "pick"])
+def test_qwenwork_account_selection_errors_are_bounded(monkeypatch, stream, stage):
+    from providers.qwenwork import chat
+
+    picks = []
+    failures = []
+    message = "qwen-selection-secret https://private.qwenwork.test/accounts " + "x" * 10000
+
+    def attempt_limit(channel):
+        if stage == "limit":
+            raise RuntimeError(message)
+        return 2
+
+    async def pick(tried):
+        picks.append(set(tried))
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", attempt_limit)
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failures.append(args))
+    monkeypatch.setattr(chat, "_log", lambda *args, **kwargs: None)
+
+    kind, result = asyncio.run(chat.chat_completions({"model": "qwork-advanced", "stream": stream}, None))
+    if stream:
+        assert kind == "stream"
+        [error] = asyncio.run(_collect_qwen_async(result))
+        assert error.startswith(b"data: ") and error.endswith(b"\n\n")
+        detail = json.loads(error[6:])
+        rendered = error
+    else:
+        assert kind == "error"
+        status, detail = result
+        assert status == 503
+        rendered = json.dumps(detail).encode()
+    assert detail["error"]["status"] == 503
+    assert detail["error"]["code"] == "channel_unavailable"
+    assert detail["error"]["channel"] == "qwenwork"
+    assert len(rendered) < 512
+    assert b"qwen-selection-secret" not in rendered and b"private.qwenwork.test" not in rendered
+    assert picks == ([] if stage == "limit" else [set(), set()])
+    assert not failures
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_qwenwork_packed_setup_exception_is_bounded_and_retried(monkeypatch, stream):
+    from providers.qwenwork import chat
+
+    token = "qwen-runtime-secret"
+    picks = []
+    failures = []
+
+    async def pick(tried):
+        picks.append(set(tried))
+        return {"id": 2 if tried else 1, "access_token": token}
+
+    def fail_packed(*args):
+        raise RuntimeError(f"Bearer {token} https://private.qwenwork.test/pack")
+
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_packed_request", fail_packed)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 2)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failures.append(args))
+
+    kind, result = asyncio.run(chat.chat_completions(
+        {"model": "qwork-advanced", "messages": [{"role": "user", "content": "ping"}], "stream": stream},
+        None,
+    ))
+    if stream:
+        rendered = b"".join(asyncio.run(_collect_qwen_async(result)))
+    else:
+        assert kind == "error"
+        rendered = repr(result).encode()
+        assert result[0] == 503
+    assert kind == "stream" if stream else True
+    assert b"Upstream request failed" in rendered
+    assert token.encode() not in rendered
+    assert b"private.qwenwork.test" not in rendered
+    assert picks == [set(), {1}]
+    assert failures == [(1, 503), (2, 503)]
+
+
+async def _collect_qwen_async(iterator):
+    return [item async for item in iterator]
+
+
+def test_qwenwork_partial_output_exception_does_not_rotate(monkeypatch):
+    from contextlib import asynccontextmanager
+    from providers.qwenwork import chat
+
+    account = {"id": 1, "access_token": "partial-qwen-secret"}
+    picks = []
+
+    async def pick(tried):
+        picks.append(set(tried))
+        return account
+
+    @asynccontextmanager
+    async def slot(_account):
+        yield
+
+    class Response:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"body":"{\\"choices\\":[{\\"delta\\":{\\"content\\":\\"partial\\"}}]}"}'
+            raise RuntimeError("Bearer partial-qwen-secret https://private.qwenwork.test/stream")
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_packed_request", lambda *args: ("https://upstream.test", {}, b"{}"))
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kwargs: Client())
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 2)
+
+    _kind, result = asyncio.run(chat.chat_completions(
+        {"model": "qwork-advanced", "messages": [{"role": "user", "content": "ping"}], "stream": True},
+        None,
+    ))
+    rendered = b"".join(asyncio.run(_collect_qwen_async(result)))
+    assert b"partial" in rendered
+    assert b'"status": 502' in rendered
+    assert b"partial-qwen-secret" not in rendered
+    assert b"private.qwenwork.test" not in rendered
+    assert picks == [set()]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("wire,status,code,error_type,retryable", [
+    ("http", 400, "invalid_image", "invalid_request_error", False),
+    ("http", 422, "invalid_image_format", "invalid_request_error", False),
+    ("http", 500, "unsupported_image_media_type", "server_error", False),
+    ("http", 500, "server_error", "server_error", True),
+    ("http", 500, "invalid_prompt", "server_error", False),
+    ("envelope", 400, "rejected", "invalid_prompt", False),
+    ("envelope", 500, "server_error", "server_error", True),
+    ("sse", 400, "invalid_image", "invalid_request_error", False),
+    ("statusless_envelope", 400, "image_too_large", "server_error", False),
+    ("statusless_envelope", 400, None, "permission_error", False),
+    ("statusless_envelope", 500, "server_error", "server_error", True),
+    ("sse", 400, "image_parse_error", "server_error", False),
+    ("sse", 400, None, "unsupported_image_media_type", False),
+    ("sse", 400, "authentication_error", "server_error", False),
+    ("sse", 500, "server_error", "server_error", True),
+    ("late_sse", 500, "server_error", "server_error", True),
+    ("large_fields", 500, "x" * 200, "y" * 200, True),
+    ("oversized_http", 500, None, "server_error", True),
+])
+def test_chat_preserves_bounded_upstream_errors(monkeypatch, stream, wire, status, code, error_type, retryable):
+    import httpx
+    from contextlib import asynccontextmanager
+    from providers.qwenwork import chat
+
+    token = "synthetic-account-secret"
+    refresh_token = "synthetic-refresh-secret"
+    other_token = "synthetic-bearer-secret"
+    message = f"Upstream rejected {token} {refresh_token} Bearer {other_token}: " + "m" * 1024
+    error = {"error": {"message": message, "code": code, "type": error_type, "debug": "private body"}}
+    picks = []
+    logs = []
+
+    async def pick(tried):
+        picks.append(set(tried))
+        return None if tried else {"id": 1, "access_token": token, "refresh_token": refresh_token}
+
+    @asynccontextmanager
+    async def slot(account):
+        yield
+
+    def respond(request):
+        if wire in {"http", "large_fields"}:
+            return httpx.Response(status, json=error)
+        if wire == "oversized_http":
+            return httpx.Response(status, text=token + "x" * (300 * 1024))
+        if wire in {"envelope", "statusless_envelope"}:
+            event = {"body": json.dumps(error), "headers": {"Authorization": token}}
+            if wire == "envelope":
+                event["statusCodeValue"] = status
+        else:
+            event = error  # Direct SSE error has no explicit status.
+        prefix = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n' if wire == "late_sse" else ""
+        return httpx.Response(200, text=prefix + "data: " + json.dumps(event) + "\n\n")
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_packed_request", lambda *args: ("https://upstream.test/chat", {}, b"{}"))
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 2)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: None)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", lambda *args: None)
+    monkeypatch.setattr(chat.db, "record_request", logs.append)
+
+    async def run():
+        kind, result = await chat.chat_completions({"model": "qwork-advanced", "stream": stream}, None)
+        if not stream:
+            assert kind == "error"
+            assert result[0] == status
+            return result[1]
+        assert kind == "stream"
+        if wire == "late_sse":
+            assert b"partial" in await anext(result)
+        peeked, detail, _, rest = await router._peek_stream(result)
+        await rest.aclose()
+        assert peeked
+        return detail
+
+    detail = asyncio.run(run())
+    fields = detail["error"]
+    assert fields["status"] == status
+    assert fields.get("code") == (code[:80] if code is not None else None)
+    assert fields["type"] == error_type[:80]
+    if wire == "oversized_http":
+        assert fields["message"] == "HTTP 500"
+    else:
+        assert fields["message"].startswith("Upstream rejected [redacted] [redacted] [redacted]")
+        assert len(fields["message"]) == 240
+    assert set(fields) == ({"status", "type", "message"} | ({"code"} if code is not None else set()))
+    rendered = repr((detail, logs))
+    for secret in (token, refresh_token, other_token, "private body"):
+        assert secret not in rendered
+    assert router._responses_error_is_retryable(status, detail) is retryable
+    assert picks == ([set(), {1}] if retryable and not (stream and wire == "late_sse") else [set()])
+
+
+@pytest.mark.parametrize("code", sorted({
+    "invalid_request_error", "authentication_error", "permission_error",
+    "invalid_prompt", "invalid_api_key", "permission_denied",
+    "invalid_parameter", "missing_required_parameter", "unsupported_parameter",
+    "invalid_image", "invalid_image_format", "invalid_base64_image",
+    "invalid_image_url", "image_too_large", "image_too_small", "image_parse_error",
+    "image_content_policy_violation", "invalid_image_mode", "image_file_too_large",
+    "unsupported_image_media_type", "empty_image_file", "failed_to_download_image",
+    "image_file_not_found",
+}))
+def test_qwenwork_deterministic_request_errors_do_not_rotate_accounts(code):
+    from providers.qwenwork.chat import _error_detail, _invalid_input
+
+    for field in ("code", "type"):
+        assert _invalid_input({"error": {field: code}})
+        status, detail = _error_detail({field: code})
+        assert status == detail["error"]["status"] == 400
+        assert detail["error"][field] == code
+
+
+def test_qwenwork_server_error_remains_retryable():
+    from providers.qwenwork.chat import _invalid_input
+
+    assert not _invalid_input({"error": {"code": "server_error", "type": "server_error"}})
 
 
 @pytest.fixture()
@@ -346,6 +614,115 @@ def test_qwenwork_build_body_applies_reasoning_switch(controls, expected):
         "feature_switches": {},
     }
     assert body["chat_context"]["extra"]["modelConfig"]["key"] == "qwork-advanced"
+    assert body["chat_context"]["text"] == body["chat_context"]["extra"]["originalContent"] == "hello"
+    assert body["chat_context"]["imageUrls"] is None
+
+
+def test_qwenwork_build_body_preserves_supported_user_and_tool_images():
+    payload = {
+        "model": "qwork-advanced",
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": "rules"}, {
+                "type": "image_url", "image_url": {"url": "https://secret.example/system.png"},
+            }]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/user.png"}},
+                {"type": "text", "text": "after"},
+            ]},
+            {"role": "tool", "tool_call_id": "call-1", "content": [
+                {"type": "text", "text": "tool before"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/tool.png"}},
+            ]},
+        ],
+    }
+    body, raw, _ = build_body(payload)
+
+    assert json.loads(raw) == body
+    assert body["system"] == "rules\n[image omitted]"
+    assert body["messages"] == [
+        {"role": "system", "content": "rules\n[image omitted]"},
+        *payload["messages"][1:],
+    ]
+    assert body["chat_context"] == {
+        "text": "before\nafter",
+        "features": [],
+        "extra": {"context": [], "modelConfig": {"key": "qwork-advanced", "is_reasoning": False},
+                  "originalContent": "before\nafter"},
+        "chatPrompt": "",
+        "imageUrls": ["https://example.test/user.png", "https://example.test/tool.png"],
+    }
+    assert "secret.example" not in raw
+
+
+@pytest.mark.parametrize("model", ["pro", "flash"])
+def test_qwenwork_legacy_pro_flash_keep_structured_images(model):
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "inspect"},
+            {"type": "image_url", "image_url": {"url": "https://example.test/image.png"}},
+        ]}],
+    }
+
+    body, raw, resolved = build_body(payload)
+
+    assert resolved in {"qwork-advanced", "qwork-auto"}
+    assert body["messages"][0]["content"] == payload["messages"][0]["content"]
+    assert body["chat_context"]["imageUrls"] == ["https://example.test/image.png"]
+    assert json.loads(raw) == body
+
+
+@pytest.mark.parametrize("model,vision", [("qwork-advanced", True), ("qwork-lite", False)])
+def test_qwenwork_direct_mixed_content_bounds_unsupported_parts(model, vision):
+    url = "https://example.test/prompt.png"
+    image = {"type": "image_url", "image_url": {"url": url}}
+    file_data = "data:application/octet-stream;base64," + "ZmFrZQ==" * 10000
+    long_text = "visible " * 10000
+    content = [
+        {"type": "text", "content": "before"},
+        {"type": "input_file", "text": "not a text part", "file_data": file_data},
+        image,
+        {"content": {"image": file_data}},
+        {"type": "input_text", "text": "", "value": "after"},
+        {"type": "output_text", "text": long_text},
+    ]
+    _, raw, _ = build_body({"model": model, "messages": [{"role": "user", "content": content}]})
+
+    body = json.loads(raw)
+    actual = body["messages"][0]["content"]
+    texts = ["before", "[unsupported content]", "[unsupported content]", "after", long_text[:16 * 1024]]
+    if vision:
+        expected = [{"type": "text", "text": text} for text in texts]
+        expected.insert(2, image)
+        assert actual == expected
+    else:
+        texts.insert(2, "[image omitted]")
+        assert actual == "\n".join(texts).strip()
+        assert url not in raw
+    context = body["chat_context"]
+    assert context["text"] == context["extra"]["originalContent"] == "\n".join(texts).strip()
+    assert context["imageUrls"] == ([url] if vision else None)
+    assert "data:application" not in raw and "ZmFrZQ==" not in raw
+    assert "not a text part" not in raw
+
+
+@pytest.mark.parametrize("model,vision", [("qwork-advanced", True), ("qwork-lite", False)])
+def test_qwenwork_build_body_mixed_tool_without_user(model, vision):
+    url = "data:image/png;base64,c3ludGhldGlj"
+    tool = {"role": "tool", "tool_call_id": "call-1", "content": [
+        {"type": "text", "text": "tool result"},
+        {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+    ]}
+    body, raw, _ = build_body({"model": model, "messages": [tool]})
+
+    assert json.loads(raw) == body
+    context = body["chat_context"]
+    assert context["text"] == context["extra"]["originalContent"] == ("tool result" if vision else "")
+    assert context["imageUrls"] == ([url] if vision else None)
+    assert body["messages"] == ([tool] if vision else [{**tool, "content": "tool result\n[image omitted]"}])
+    if not vision:
+        assert url not in raw
 
 
 def test_build_body_maps_legacy_ids_to_official_keys():

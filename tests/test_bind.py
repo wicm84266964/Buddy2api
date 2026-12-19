@@ -4,7 +4,7 @@ The binder is gone, split into one name-only gate and one queue:
 
 * ``router.admit_model(key, name)`` judges the *name* and hands back the bare
   inner id, or rejects with 400. It never looks at accounts, so a model stays
-  admitted even when every pool is empty. There is no 403 any more — that code
+  admitted even when every pool is empty. There is no 403 any more 鈥?that code
   was the old channel-mismatch rejection and nothing answers with it now.
 * ``router.account_queue(name, key)`` is the ordered list of accounts a request
   would spend, one flat cross-channel order (priority, channel order, id),
@@ -14,6 +14,7 @@ The binder is gone, split into one name-only gate and one queue:
 """
 
 import asyncio
+import copy
 import json
 
 import httpx
@@ -698,3 +699,423 @@ def test_admission_passes_before_the_pool_is_asked(client_db, monkeypatch):
     assert response.status_code == 503
     assert response.status_code != 403
     assert response.json()["error"]["code"] == "channel_unavailable"
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("responses_path", [False, True])
+def test_dispatch_exception_hides_details_and_preserves_failover(monkeypatch, fallback, responses_path):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(providers, "get_provider", lambda _: object())
+    queue = [("xcfail", _account("xcfail", 1))]
+    if fallback:
+        queue.append(("xcok", _account("xcok", 2)))
+    token = "synthetic-dispatch-token"
+    url = "https://upstream.test/private/chat"
+    calls = []
+
+    async def dispatch(bound, _payload, _info):
+        calls.append(bound.channel)
+        if bound.channel == "xcfail":
+            raise RuntimeError(f"Bearer {token} while calling {url}")
+        return ("json", {"model": "auto", "choices": []})
+
+    monkeypatch.setattr(router, "_chat_after_bind_no_echo", dispatch)
+    payload_factory = (lambda _channel, _model: {}) if responses_path else None
+    result = asyncio.run(router._walk_account_queue("auto", {}, None, queue, payload_factory=payload_factory))
+
+    if fallback:
+        assert calls == ["xcfail", "xcok"]
+        assert result[0] == "json"
+    else:
+        assert calls == ["xcfail"]
+        kind, (status, detail) = result
+        assert kind == "error"
+        assert status == 502
+        rendered = json.dumps(detail)
+        assert token not in rendered
+        assert url not in rendered
+        assert detail == {"error": {
+            "message": "dispatch failed",
+            "type": "upstream_error",
+            "code": "upstream_error",
+            "channel": "xcfail",
+        }}
+
+
+def _responses_image_payload(model="xchat", stream=False):
+    return {
+        "model": model,
+        "stream": stream,
+        "input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "inspect"},
+            {"type": "input_image", "image_url": {
+                "url": "https://example.test/image.png",
+            }},
+        ]}],
+    }
+
+
+@pytest.mark.parametrize(('status', 'code', 'error_type'), [
+    (400, 'invalid_image', 'invalid_request_error'),
+    (401, 'invalid_api_key', 'authentication_error'),
+    (403, None, 'upstream_error'),
+    (422, 'invalid_parameter', 'invalid_request_error'),
+    (422, None, 'server_error'),
+    (500, 'image_content_policy_violation', 'server_error'),
+    (500, None, 'failed_to_download_image'),
+])
+def test_responses_cross_channel_stops_on_request_error(
+    two_cross_channels, monkeypatch, status, code, error_type
+):
+    fail, ok = two_cross_channels
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(router, "supports_images", lambda channel, _model: channel == "xcfail")
+    error = {"message": "request rejected", "type": error_type, "code": code}
+    expected = ("error", (status, {"error": error}))
+
+    async def fail_response(_payload, _api_key_info):
+        fail.calls += 1
+        return expected
+
+    monkeypatch.setattr(fail, "chat_completions", fail_response)
+    result = asyncio.run(router.responses_after_name(
+        "xchat", _responses_image_payload(),
+        {"id": 7, "name": "k", "default_channel": "*"},
+    ))
+
+    assert fail.calls == 1
+    assert ok.calls == 0
+    assert result == expected
+
+
+@pytest.mark.parametrize("fields", [
+    {"code": "invalid_image"},
+    {"code": "invalid_prompt"},
+    {"code": "image_file_not_found", "status": 500, "type": "server_error"},
+    {"type": "unsupported_image_media_type"},
+    {"status": 422, "type": "server_error"},
+])
+def test_responses_cross_channel_replays_terminal_stream_error(two_cross_channels, monkeypatch, fields):
+    fail, ok = two_cross_channels
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(router, "supports_images", lambda channel, _model: channel == "xcfail")
+    error = {"message": "request rejected", **fields}
+    closed = []
+
+    async def fail_stream(_payload, _api_key_info):
+        async def chunks():
+            try:
+                yield f"data: {json.dumps({'error': error})}\n\n".encode()
+                pytest.fail("The terminal upstream stream should not be advanced again")
+            finally:
+                closed.append(True)
+
+        return ("stream", chunks())
+
+    monkeypatch.setattr(fail, "chat_completions", fail_stream)
+
+    async def run():
+        kind, stream = await router.responses_after_name(
+            "xchat", _responses_image_payload(stream=True),
+            {"id": 7, "name": "k", "default_channel": "*"},
+        )
+        assert closed == [True]  # Closed before the client starts consuming the replay.
+        assert ok.calls == 0
+        assert kind == "stream"
+        return [json.loads(line[6:]) async for chunk in stream
+                for line in chunk.splitlines() if line.startswith("data: ")]
+
+    events = asyncio.run(run())
+    assert events[-1]["type"] == "response.failed"
+    assert events[-1]["response"]["error"] == {
+        "message": "request rejected",
+        "code": fields.get("code") or fields["type"],
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status,fields,retryable", [
+    (400, {"type": "server_error"}, False),
+    (422, {"type": "server_error"}, False),
+    (500, {"code": "image_parse_error", "type": "server_error"}, False),
+    (500, {"type": "invalid_request_error"}, False),
+    (500, {"type": "server_error"}, True),
+])
+def test_chat_qoder_queue_only_retries_transient_errors(monkeypatch, stream, status, fields, retryable):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(providers, "get_provider", lambda _: object())
+    queue = [("qoder", _account("qoder", 1)), ("qoder-i", _account("qoder-i", 2))]
+    error = {"error": {"message": "request rejected", "status": status, **fields}}
+    calls = []
+    closed = []
+
+    async def dispatch(bound, payload, info):
+        calls.append(bound.channel)
+        if bound.channel == "qoder-i":
+            return ("json", {"model": "auto", "choices": []})
+        if not stream:
+            return ("error", (status, error))
+
+        async def chunks():
+            try:
+                yield f"data: {json.dumps(error)}\n\n".encode()
+                pytest.fail("The rejected upstream stream should not be advanced again")
+            finally:
+                closed.append(True)
+
+        return ("stream", chunks())
+
+    monkeypatch.setattr(router, "_chat_after_bind_no_echo", dispatch)
+
+    async def run():
+        kind, result = await router._walk_account_queue("auto", {"stream": stream}, None, queue)
+        if stream:
+            assert closed == [True]
+        if retryable:
+            assert kind == "json"
+        elif stream:
+            assert kind == "stream"
+            assert [json.loads(chunk.decode()[6:]) async for chunk in result] == [error]
+        else:
+            assert (kind, result) == ("error", (status, error))
+
+    asyncio.run(run())
+    assert calls == (["qoder", "qoder-i"] if retryable else ["qoder"])
+
+
+@pytest.mark.parametrize("cross_channel", [False, True])
+def test_codex_responses_nonvision_budgets_after_image_downgrade(qwen_enabled, monkeypatch, cross_channel):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", str(int(cross_channel)))
+    monkeypatch.setattr(router, "supports_images", lambda _channel, _model: False)
+    monkeypatch.setattr(router, "codex_prompt_limit", lambda _channel, _model: (256, 33024))
+    _pool(monkeypatch, qwenwork=[_account("qwenwork", 11)])
+    model = "qwenwork/qwork-advanced"
+    payload = _responses_image_payload(model)
+    payload["input"][0]["content"][1]["image_url"]["url"] = "data:image/png;base64," + "a" * 2_000_000
+    original = copy.deepcopy(payload)
+
+    result = asyncio.run(router.responses_after_name(
+        model, payload, {"default_channel": "qwenwork", "client_type": "codex"},
+    ))
+
+    assert result[0] == "json"
+    assert qwen_enabled.last_payload["messages"] == [{"role": "user", "content": "inspect\n[image omitted]"}]
+    assert payload == original
+
+
+@pytest.mark.parametrize("limit, succeeds", [(4096, True), (64, False)])
+def test_codex_responses_vision_budgets_structured_images(qwen_enabled, monkeypatch, limit, succeeds):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(router, "supports_images", lambda channel, model: (channel, model) == ("qwenwork", "qwork-advanced"))
+    monkeypatch.setattr(router, "codex_prompt_limit", lambda _channel, _model: (limit, limit + 32768))
+    _pool(monkeypatch, qwenwork=[_account("qwenwork", 11)])
+    model = "qwenwork/qwork-advanced"
+    payload = _responses_image_payload(model)
+    url = "data:image/png;base64," + "a" * 2_000_000
+    payload["input"][0]["content"][1]["image_url"]["url"] = url
+
+    result = asyncio.run(router.responses_after_name(
+        model, payload, {"default_channel": "qwenwork", "client_type": "codex"},
+    ))
+
+    if succeeds:
+        assert result[0] == "json"
+        assert qwen_enabled.last_payload["messages"][0]["content"][1] == {
+            "type": "image_url", "image_url": {"url": url},
+        }
+    else:
+        assert result[0] == "error"
+        assert result[1][0] == 400
+        assert result[1][1]["error"]["code"] == "prompt_too_long"
+        assert qwen_enabled.last_payload is None
+
+
+def test_codex_responses_cross_channel_skips_hop_that_cannot_fit(two_cross_channels, monkeypatch):
+    fail, ok = two_cross_channels
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(router, "supports_images", lambda channel, _model: channel == "xcfail")
+    monkeypatch.setattr(router, "codex_prompt_limit", lambda _channel, _model: (256, 33024))
+    payload = _responses_image_payload()
+    payload["input"][0]["content"][1]["image_url"]["url"] = "data:image/png;base64," + "a" * 100_000
+
+    result = asyncio.run(router.responses_after_name(
+        "xchat", payload, {"default_channel": "*", "client_type": "codex"},
+    ))
+
+    assert result[0] == "json"
+    assert fail.calls == 0
+    assert ok.calls == 1
+    assert ok.last_payload["messages"][0]["content"] == "inspect\n[image omitted]"
+
+
+def test_codex_responses_cross_channel_trims_each_hop_from_canonical_payload(two_cross_channels, monkeypatch):
+    fail, ok = two_cross_channels
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(router, "supports_images", lambda channel, _model: channel == "xcok")
+    monkeypatch.setattr(router, "codex_prompt_limit", lambda channel, _model: (256 if channel == "xcfail" else 4096, 40000))
+    payload = _responses_image_payload()
+    url = "data:image/png;base64," + "a" * 100_000
+    payload["input"][0]["content"][1]["image_url"]["url"] = url
+    payload["instructions"] = "Keep me"
+    payload["input"] = [
+        {"type": "message", "role": "user", "content": "old text " * 256},
+        {"type": "function_call", "name": "first", "call_id": "old", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "old", "output": "old result"},
+        *payload["input"],
+        {"type": "function_call", "name": "first", "call_id": "one", "arguments": "{}"},
+        {"type": "function_call", "name": "second", "call_id": "two", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "one", "output": "first result"},
+        {"type": "function_call_output", "call_id": "two", "output": "second result"},
+    ]
+    original = copy.deepcopy(payload)
+    renders = []
+    convert = router.responses.responses_to_chat
+
+    def convert_once(source, *, supports_images):
+        assert source == original
+        renders.append(supports_images)
+        return convert(source, supports_images=supports_images)
+
+    async def fail_response(payload, _api_key_info):
+        fail.last_payload = payload
+        return ("error", (503, {"error": {"code": "channel_unavailable"}}))
+
+    monkeypatch.setattr(fail, "chat_completions", fail_response)
+    monkeypatch.setattr(router.responses, "responses_to_chat", convert_once)
+    result = asyncio.run(router.responses_after_name(
+        "xchat", payload, {"default_channel": "*", "client_type": "codex"},
+    ))
+
+    assert result[0] == "json"
+    assert renders == [False, True]
+    assert payload == original
+    first, second = (stub.last_payload["messages"] for stub in (fail, ok))
+    assert [msg["role"] for msg in first] == ["system", "user", "assistant", "tool", "tool"]
+    assert first[0]["content"] == second[0]["content"] == "Keep me"
+    assert first[1]["content"] == "inspect\n[image omitted]"
+    assert second[1]["content"] == "old text " * 256
+    assert second[3]["tool_call_id"] == second[2]["tool_calls"][0]["id"] == "old"
+    assert second[4]["content"][1]["image_url"]["url"] == url
+    assert first[2:] == second[5:]
+    assert [call["id"] for call in first[2]["tool_calls"]] == [msg["tool_call_id"] for msg in first[3:]] == ["one", "two"]
+
+
+def test_responses_cross_channel_failover_renders_each_hop_capability(two_cross_channels, monkeypatch):
+    fail, ok = two_cross_channels
+    monkeypatch.setattr(router, "supports_images", lambda channel, _model: channel == "xcfail")
+
+    async def fail_response(payload, _api_key_info):
+        fail.last_payload = payload
+        return ("error", (503, {"error": {
+            "message": "channel unavailable", "type": "server_error",
+            "code": "channel_unavailable",
+        }}))
+
+    fail.chat_completions = fail_response
+    result = asyncio.run(router.responses_after_name(
+        "xchat", _responses_image_payload(),
+        {"id": 7, "name": "k", "default_channel": "*"},
+    ))
+
+    assert result[0] == "json"
+    assert fail.last_payload["messages"][0]["content"][1]["type"] == "image_url"
+    assert ok.last_payload["messages"][0]["content"] == "inspect\n[image omitted]"
+    assert result[1]["model"] == "xchat"
+
+
+def test_responses_cross_channel_failover_renders_mixed_tool_output(two_cross_channels, monkeypatch):
+    fail, ok = two_cross_channels
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    monkeypatch.setattr(router, "supports_images", lambda channel, _model: channel == "xcok")
+    image_blob = "Aa9+/Zb8" * 128
+    file_blob = "Bb8+/Yc7" * 128
+    data_url = "data:image/png;base64," + image_blob
+    http_url = "https://example.test/tool-image.png"
+    payload = {"model": "xchat", "input": [{
+        "type": "function_call_output",
+        "call_id": "inspect",
+        "output": [
+            {"type": "output_text", "text": "before"},
+            {"type": "input_image", "image_url": data_url},
+            {"type": "input_file", "file_data": "data:application/pdf;base64," + file_blob},
+            {"type": "input_image", "image_url": http_url},
+            {"type": "output_text", "text": "after"},
+        ],
+    }]}
+    original = copy.deepcopy(payload)
+
+    async def fail_response(chat_payload, _api_key_info):
+        fail.last_payload = chat_payload
+        return ("error", (503, {"error": {"code": "channel_unavailable"}}))
+
+    monkeypatch.setattr(fail, "chat_completions", fail_response)
+    result = asyncio.run(router.responses_after_name(
+        "xchat", payload, {"default_channel": "*"},
+    ))
+
+    assert result[0] == "json"
+    assert fail.last_payload["messages"] == [{
+        "role": "tool", "tool_call_id": "inspect",
+        "content": "before\n[image omitted]\n[unsupported content]\n[image omitted]\nafter",
+    }]
+    assert ok.last_payload["messages"] == [{
+        "role": "tool", "tool_call_id": "inspect",
+        "content": [
+            {"type": "text", "text": "before"},
+            {"type": "image_url", "image_url": {"url": data_url}},
+            {"type": "text", "text": "[unsupported content]"},
+            {"type": "image_url", "image_url": {"url": http_url}},
+            {"type": "text", "text": "after"},
+        ],
+    }]
+    assert payload == original
+    rendered = json.dumps(fail.last_payload)
+    assert "data:" not in rendered and http_url not in rendered
+    assert image_blob[:64] not in rendered and file_blob[:64] not in rendered
+    assert file_blob[:64] not in json.dumps(ok.last_payload)
+
+
+def test_responses_cross_channel_failover_stream_closes_failed_hop(two_cross_channels, monkeypatch):
+    fail, ok = two_cross_channels
+    monkeypatch.setattr(router, "supports_images", lambda channel, _model: channel == "xcfail")
+    closed = []
+
+    async def fail_stream(payload, _api_key_info):
+        fail.last_payload = payload
+
+        async def chunks():
+            try:
+                yield b'data: {"error":{"message":"down","type":"server_error","code":"channel_unavailable"}}\n\n'
+            finally:
+                closed.append("failed")
+
+        return ("stream", chunks())
+
+    async def ok_stream(payload, _api_key_info):
+        ok.last_payload = payload
+
+        async def chunks():
+            yield b'data: {"id":"ok","model":"xchat","choices":[{"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
+            yield b'data: {"id":"ok","model":"xchat","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            yield b'data: [DONE]\n\n'
+
+        return ("stream", chunks())
+
+    fail.chat_completions = fail_stream
+    ok.chat_completions = ok_stream
+    result = asyncio.run(router.responses_after_name(
+        "xchat", _responses_image_payload(stream=True),
+        {"id": 7, "name": "k", "default_channel": "*"},
+    ))
+    assert result[0] == "stream"
+
+    async def collect(stream):
+        return [chunk async for chunk in stream]
+
+    output = asyncio.run(collect(result[1]))
+    assert output
+    assert closed == ["failed"]
+    assert fail.last_payload["messages"][0]["content"][1]["type"] == "image_url"
+    assert ok.last_payload["messages"][0]["content"] == "inspect\n[image omitted]"
+    assert b'"model":"xchat"' in b"".join(
+        chunk if isinstance(chunk, bytes) else chunk.encode() for chunk in output
+    )

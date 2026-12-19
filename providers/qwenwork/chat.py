@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from typing import AsyncGenerator
@@ -111,7 +112,68 @@ def _log(api_key_info, account, model_name, stream, prompt_t, completion_t, tota
         pass
 
 
-def _split_messages(payload: dict) -> tuple[str, list]:
+_IMAGE_PLACEHOLDER = "[image omitted]"
+_UNSUPPORTED_CONTENT_PLACEHOLDER = "[unsupported content]"
+_TEXT_PART_LIMIT = 16 * 1024
+
+
+def _image_part(value: dict) -> dict | None:
+    source = value.get("image_url", value.get("image"))
+    if isinstance(source, dict):
+        url = source.get("url")
+        detail = source.get("detail")
+    else:
+        url = source
+        detail = value.get("detail")
+    if not isinstance(url, str) or not url:
+        return None
+    image_url = {"url": url}
+    if detail is not None:
+        image_url["detail"] = detail
+    return {"type": "image_url", "image_url": image_url}
+
+
+def _content_parts(value, *, supports_images: bool) -> list[dict]:
+    if isinstance(value, str):
+        return [{"type": "text", "text": value}]
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if kind in ("text", "input_text", "output_text"):
+            for key in ("text", "content", "value"):
+                text = value.get(key)
+                if isinstance(text, str) and text:
+                    return [{"type": "text", "text": text[:_TEXT_PART_LIMIT]}]
+            return [{"type": "text", "text": ""}]
+        if kind in ("image_url", "input_image", "image"):
+            image = _image_part(value)
+            return [image] if image is not None and supports_images else [
+                {"type": "text", "text": _IMAGE_PLACEHOLDER}
+            ]
+        # Unknown parts can carry inline file/image data; don't stringify them.
+        return [{"type": "text", "text": _UNSUPPORTED_CONTENT_PLACEHOLDER}]
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            parts.extend(_content_parts(item, supports_images=supports_images))
+        return parts
+    if value is None:
+        return []
+    return [{"type": "text", "text": str(value)}]
+
+
+def _content_for_model(value, *, supports_images: bool, force_text: bool = False):
+    parts = _content_parts(value, supports_images=supports_images and not force_text)
+    if not force_text and supports_images and any(part.get("type") == "image_url" for part in parts):
+        return parts
+    return "\n".join(part.get("text", _IMAGE_PLACEHOLDER) for part in parts).strip()
+
+
+def _model_supports_images(model: str) -> bool:
+    from provider_capabilities import supports_images
+
+    return supports_images("qwenwork", model)
+
+def _split_messages(payload: dict, *, supports_images: bool = False) -> tuple[str, list]:
     system_parts = []
     messages = []
     for item in payload.get("messages") or []:
@@ -119,37 +181,52 @@ def _split_messages(payload: dict) -> tuple[str, list]:
             continue
         role = item.get("role") or "user"
         if role == "system":
-            content = item.get("content") or ""
-            if isinstance(content, list):
-                content = "".join(
-                    part.get("text", "") if isinstance(part, dict) else str(part)
-                    for part in content
-                )
+            content = _content_for_model(item.get("content") or "", supports_images=False, force_text=True)
             if content:
                 system_parts.append(str(content))
             continue
-        messages.append(item)
+        normalized = dict(item)
+        if "content" in normalized:
+            normalized["content"] = _content_for_model(
+                normalized.get("content"), supports_images=supports_images
+            )
+        messages.append(normalized)
     return "\n\n".join(system_parts), messages
 
 
-def _last_user_text(messages: list) -> str:
-    for item in reversed(messages):
-        if not isinstance(item, dict) or item.get("role") != "user":
+def _prompt_context(messages: list) -> tuple[str, list[str] | None]:
+    # Local wire contract: keep the last user prompt as text (fall back to the
+    # latest mixed tool result if there is no user text). imageUrls indexes the
+    # user/tool image parts in transcript order; messages keep their full parts.
+    user_text = tool_text = ""
+    image_urls = []
+    for item in messages:
+        role, content = item.get("role"), item.get("content")
+        if role not in {"user", "tool"}:
             continue
-        content = item.get("content")
-        if isinstance(content, str):
-            return content
-    return ""
+        if isinstance(content, list):
+            image_urls.extend(part["image_url"]["url"] for part in content if part["type"] == "image_url")
+            text = "\n".join(part["text"] for part in content if part["type"] == "text").strip()
+            if role == "tool" and text:
+                tool_text = text
+        elif isinstance(content, str):
+            text = content
+        else:
+            continue
+        if role == "user":
+            user_text = text
+    return user_text or tool_text, image_urls or None
 
 
 def build_body(payload: dict) -> tuple[dict, str, str]:
     model = translate_model(str(payload.get("model") or "qwork-advanced"))
     request_id = str(payload.get("request_id") or uuid.uuid4())
     session_id = str(payload.get("session_id") or uuid.uuid4())
-    system, messages = _split_messages(payload)
+    supports_images = _model_supports_images(model)
+    system, messages = _split_messages(payload, supports_images=supports_images)
     if system:
         messages = [{"role": "system", "content": system}, *messages]
-    last_user = _last_user_text(messages)
+    prompt_text, image_urls = _prompt_context(messages)
     reasoning_control = resolve_reasoning_control(payload)
     is_reasoning = reasoning_control.enabled is True
     parameters = {}
@@ -166,15 +243,15 @@ def build_body(payload: dict) -> tuple[dict, str, str]:
         "stream": True,
         "chat_task": "FREE_INPUT",
         "chat_context": {
-            "text": last_user,
+            "text": prompt_text,
             "features": [],
             "extra": {
                 "context": [],
                 "modelConfig": {"key": model, "is_reasoning": is_reasoning},
-                "originalContent": last_user,
+                "originalContent": prompt_text,
             },
             "chatPrompt": "",
-            "imageUrls": None,
+            "imageUrls": image_urls,
         },
         "is_reply": True,
         "is_retry": False,
@@ -271,31 +348,118 @@ def _headers_for(account: dict, url: str, body: str, model: str, request_id: str
     return headers
 
 
-def envelope_error(raw: str) -> str | None:
-    text = (raw or "").strip()
-    if not text:
+_ERROR_BODY_LIMIT = 256 * 1024
+_CREDENTIAL_PATTERN = re.compile(
+    r"(?i)\bbearer\s+[^\s,;\"']+|"
+    r"\b(?:authorization|(?:access|refresh|auth|api)[_-]?token|api[_-]?key|token)"
+    r"[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)|"
+    r"data:[^\s,]+;base64,[^\s\"']+|"
+    r"https?://[^\s\"'<>]+"
+)
+
+
+def _error_field(value, limit: int, secrets: tuple[str, ...]) -> str:
+    if type(value) not in (str, int):
+        return ""
+    text = str(value).strip()
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return _CREDENTIAL_PATTERN.sub("[redacted]", text)[:limit]
+
+
+def _error_json(raw):
+    if not isinstance(raw, (str, bytes)):
         return None
     try:
-        outer = json.loads(text)
-    except json.JSONDecodeError:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
         return None
-    if not isinstance(outer, dict):
-        return None
-    status = outer.get("statusCodeValue")
+
+
+async def _read_error_body(response: httpx.Response) -> bytes:
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > _ERROR_BODY_LIMIT:
+            return b""
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _error_status(value) -> int | None:
+    if isinstance(value, str) and len(value) == 3 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and 400 <= value <= 599 else None
+
+
+def _error_detail(raw, *, status: int | None = None, secrets: tuple[str, ...] = ()) -> tuple[int, dict] | None:
+    """Extract only bounded, redacted error fields; HTTP status takes precedence."""
+    outer = raw if isinstance(raw, dict) else _error_json(raw)
+    outer = outer if isinstance(outer, dict) else {}
     inner = outer.get("body")
-    payload = inner
-    if isinstance(inner, str):
-        try:
-            payload = json.loads(inner)
-        except json.JSONDecodeError:
-            payload = {"message": inner}
-    if isinstance(status, int) and status >= 400:
-        if isinstance(payload, dict):
-            return str(payload.get("message") or payload.get("code") or inner or status)
-        return str(inner or status)
-    if isinstance(payload, dict) and str(payload.get("code") or "") in {"400", "401", "403"}:
-        return str(payload.get("message") or payload.get("code"))
-    return None
+    body = inner if isinstance(inner, dict) else _error_json(inner)
+    body = body if isinstance(body, dict) else {}
+    nested = next((obj["error"] for obj in (body, outer) if isinstance(obj.get("error"), dict)), None)
+    sources = (nested or {}, body, outer)
+
+    def field(key, limit):
+        return next((value for obj in sources if (value := _error_field(obj.get(key), limit, secrets))), "")
+
+    code = field("code", 80)
+    kind = field("type", 80)
+    status = status or next((value for obj in (outer, body, nested or {})
+                             for key in ("statusCodeValue", "status", "status_code", "statusCode", "code")
+                             if (value := _error_status(obj.get(key)))), None)
+    request_error = any(value in _REQUEST_ERROR_CODES or value.startswith("invalid_")
+                        for value in (code, kind))
+    if status is None and nested is None and not request_error and "server_error" not in (code, kind):
+        return None
+    if status is None:
+        status = 400 if request_error else 500
+    message = field("message", 240)
+    if not message:
+        plain = next((value for value in (inner, body.get("error"), outer.get("error"), raw)
+                      if isinstance(value, (str, bytes)) and 0 < len(value) <= 240), "")
+        if isinstance(plain, bytes):
+            plain = plain.decode("utf-8", errors="replace")
+        if not plain.lstrip().startswith(("{", "[", "<", '\"')):
+            message = _error_field(plain, 240, secrets)
+    error = {
+        "status": status,
+        "type": kind or ("server_error" if status >= 500 else
+                         "rate_limit_error" if status == 429 else "invalid_request_error"),
+        "message": message or f"HTTP {status}",
+    }
+    if code:
+        error["code"] = code
+    return status, {"error": error}
+
+
+# Keep QwenWork account failover aligned with the router/Qoder request-error
+# classification. These errors describe the request, not the account, even when
+# an upstream incorrectly reports them with a retryable HTTP status.
+_REQUEST_ERROR_CODES = frozenset({
+    "invalid_request_error", "authentication_error", "permission_error",
+    "invalid_prompt", "invalid_api_key", "permission_denied",
+    "invalid_parameter", "missing_required_parameter", "unsupported_parameter",
+    "invalid_image", "invalid_image_format", "invalid_base64_image",
+    "invalid_image_url", "image_too_large", "image_too_small", "image_parse_error",
+    "image_content_policy_violation", "invalid_image_mode", "image_file_too_large",
+    "unsupported_image_media_type", "empty_image_file", "failed_to_download_image",
+    "image_file_not_found",
+})
+
+
+def _invalid_input(detail: dict) -> bool:
+    error = detail.get("error") if isinstance(detail, dict) else None
+    if not isinstance(error, dict):
+        return False
+    return any(error.get(key) in _REQUEST_ERROR_CODES for key in ("code", "type"))
+
+
+def envelope_error(raw: str) -> str | None:
+    error = _error_detail(raw)
+    return error[1]["error"]["message"] if error else None
 
 
 def usage_from_payload(raw: str) -> tuple[dict, str]:
@@ -312,12 +476,12 @@ def usage_from_payload(raw: str) -> tuple[dict, str]:
     return usage, finish
 
 
-def unwrap_sse_payload(raw: str) -> list[str]:
+def unwrap_sse_payload(raw: str, *, check_error: bool = True) -> list[str]:
     """Peel the QwenWork outer envelope; return inner OpenAI SSE data payloads."""
     text = raw.strip()
     if not text or text == "[DONE]" or text == "{}":
         return []
-    if envelope_error(text):
+    if check_error and _error_detail(text):
         return []
     try:
         outer = json.loads(text)
@@ -407,6 +571,25 @@ async def _pick(tried: set[int]) -> dict | None:
     return None
 
 
+def _unavailable_detail() -> dict:
+    return {"error": {"message": "No available accounts", "status": 503,
+                      "type": "channel_unavailable", "code": "channel_unavailable", "channel": CHANNEL_ID}}
+
+
+def _account_id(account: object) -> int | None:
+    if not isinstance(account, dict):
+        return None
+    value = account.get("id")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
 async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
     client_wants_stream = bool(payload.get("stream"))
     log_model = None
@@ -420,58 +603,114 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
         return ("stream", _stream(raw, request_id, upstream_model, api_key_info, model_name))
 
     tried: set[int] = set()
-    last_error = None
-    max_attempts = auth_manager.account_attempt_limit(CHANNEL_ID)
-    for attempt in range(max_attempts):
-        account = await _pick(tried)
+    unavailable = ("error", (503, _unavailable_detail()))
+    last_error = unavailable
+    try:
+        max_attempts = auth_manager.account_attempt_limit(CHANNEL_ID)
+        attempts = range(max_attempts)
+    except Exception:
+        return unavailable
+    for attempt in attempts:
+        try:
+            account = await _pick(tried)
+        except Exception:
+            last_error = unavailable
+            continue
         if not account:
             break
-        tried.add(account["id"])
+        account_id = _account_id(account)
+        if account_id is None:
+            last_error = unavailable
+            continue
+        tried.add(account_id)
         t0 = time.time()
+        secrets = (str(account.get("access_token") or ""), str(account.get("refresh_token") or ""))
+        output_started = False
         try:
             url, headers, packed = _packed_request(account, raw, upstream_model)
             chunks: list[dict] = []
+            failure = None
+            saw_output = False
+            saw_terminal = False
             async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=120.0) as client:
                 async with client.stream("POST", url, headers=headers, content=packed) as response:
                     if response.status_code >= 400:
-                        text = (await response.aread()).decode("utf-8", errors="replace")[:400]
-                        auth_manager.mark_account_failure(account["id"], response.status_code)
-                        last_error = (
-                            "error",
-                            (response.status_code, {"error": {"message": text, "type": "server_error"}}),
-                        )
-                        _log(
-                            api_key_info, account, model_name, False, 0, 0, 0,
-                            "retry" if response.status_code in RETRYABLE_STATUS and attempt < max_attempts - 1 else "error",
-                            response.status_code, text, t0,
-                            increment_usage=response.status_code not in RETRYABLE_STATUS or attempt == max_attempts - 1,
-                        )
-                        if response.status_code not in RETRYABLE_STATUS:
-                            return last_error
-                        continue
-                    auth_manager.mark_account_success(account["id"])
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        env_err = envelope_error(data)
-                        if env_err:
-                            last_error = (
-                                "error",
-                                (400, {"error": {"message": env_err, "type": "invalid_request_error"}}),
-                            )
-                            chunks = []
-                            break
-                        for inner in unwrap_sse_payload(data):
-                            try:
-                                chunks.append(json.loads(inner))
-                            except json.JSONDecodeError:
+                        failure = _error_detail(await _read_error_body(response), status=response.status_code, secrets=secrets)
+                    else:
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
                                 continue
-            if last_error and last_error[0] == "error" and last_error[1][0] == 400 and not chunks:
-                _log(api_key_info, account, model_name, False, 0, 0, 0, "error", 400, str(last_error[1][1])[:400], t0)
-                return last_error
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                saw_terminal = True
+                                continue
+                            failure = _error_detail(data, secrets=secrets)
+                            if failure is not None:
+                                break
+                            try:
+                                outer = json.loads(data)
+                            except (TypeError, ValueError):
+                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                break
+                            if not isinstance(outer, dict):
+                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                break
+                            if str(outer.get("body") or "").strip() == "[DONE]":
+                                saw_terminal = True
+                            outer_usage, outer_finish = usage_from_payload(data)
+                            saw_terminal = saw_terminal or bool(outer_finish)
+                            inners = unwrap_sse_payload(data, check_error=False)
+                            if not inners and data not in {"{}", "null"} and not saw_terminal:
+                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                break
+                            for inner in inners:
+                                try:
+                                    item = json.loads(inner)
+                                except (TypeError, ValueError):
+                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                    break
+                                if not isinstance(item, dict):
+                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                    break
+                                _usage, finish = usage_from_payload(inner)
+                                saw_terminal = saw_terminal or bool(finish)
+                                choices = item.get("choices")
+                                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                    break
+                                choice = choices[0]
+                                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                                message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                                calls = delta.get("tool_calls") or message.get("tool_calls") or []
+                                valid = bool(delta.get("content") or delta.get("reasoning_content")
+                                             or message.get("content") or calls)
+                                saw_output = saw_output or valid
+                                # Non-stream responses are buffered locally; an
+                                # incomplete upstream response may still retry.
+                                output_started = output_started or (client_wants_stream and valid)
+                                chunks.append(item)
+                            if failure is not None:
+                                break
+            if failure is None and (not saw_output or not saw_terminal):
+                status = 502 if output_started else 503
+                failure = _error_detail("Malformed upstream stream", status=status, secrets=secrets)
+            if failure is not None:
+                status, detail = failure
+                invalid_input = _invalid_input(detail)
+                if not invalid_input:
+                    auth_manager.mark_account_failure(account_id, status)
+                retry = status in RETRYABLE_STATUS and not invalid_input and not output_started
+                retrying = retry and attempt < max_attempts - 1
+                _log(api_key_info, account, model_name, False, 0, 0, 0,
+                     "retry" if retrying else "error", status, detail["error"]["message"], t0,
+                     increment_usage=not retrying)
+                last_error = ("error", failure)
+                if not retry:
+                    return last_error
+                continue
             aggregated = _aggregate(chunks, model_name)
             usage = aggregated.get("usage") or {}
+            auth_manager.mark_account_success(account_id)
             _log(
                 api_key_info, account, model_name, False,
                 int(usage.get("prompt_tokens") or 0),
@@ -482,77 +721,127 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
             )
             return ("json", aggregated)
         except (httpx.HTTPError, EncodeError) as exc:
-            auth_manager.mark_account_failure(account["id"], 503)
-            last_error = ("error", (503, {"error": {"message": str(exc)[:240], "type": "server_error"}}))
-            continue
-    return last_error or (
-        "error",
-        (503, {
-            "error": {
-                "message": "No available accounts",
-                "type": "channel_unavailable",
-                "code": "channel_unavailable",
-                "channel": CHANNEL_ID,
-            }
-        }),
-    )
+            status = 502 if output_started else 503
+            auth_manager.mark_account_failure(account_id, status)
+            last_error = ("error", _error_detail({"message": str(exc)}, status=status, secrets=secrets))
+            if output_started or attempt >= max_attempts - 1:
+                return last_error
+        except rate_limiter.RateLimitError:
+            raise
+        except Exception:
+            status = 502 if output_started else 503
+            auth_manager.mark_account_failure(account_id, status)
+            last_error = ("error", _error_detail("Upstream request failed", status=status, secrets=secrets))
+            if output_started or attempt >= max_attempts - 1:
+                return last_error
+    return last_error
 
 
 async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, model_name: str) -> AsyncGenerator[bytes, None]:
     tried: set[int] = set()
-    last_error = b'data: {"error":{"message":"No available accounts"}}\n\n'
-    last_status = 503
-    max_attempts = auth_manager.account_attempt_limit(CHANNEL_ID)
-    for attempt in range(max_attempts):
-        account = await _pick(tried)
+    unavailable = _unavailable_detail()
+    last_detail = unavailable
+    try:
+        attempts = range(auth_manager.account_attempt_limit(CHANNEL_ID))
+    except Exception:
+        attempts = range(0)
+    for _attempt in attempts:
+        try:
+            account = await _pick(tried)
+        except Exception:
+            last_detail = unavailable
+            continue
         if not account:
             break
-        tried.add(account["id"])
+        account_id = _account_id(account)
+        if account_id is None:
+            last_detail = unavailable
+            continue
+        tried.add(account_id)
         t0 = time.time()
         output_started = False
+        failure = None
+        secrets = (str(account.get("access_token") or ""), str(account.get("refresh_token") or ""))
         usage: dict = {}
         finish = "stop"
+        saw_valid = False
+        saw_terminal = False
         try:
             url, headers, packed = _packed_request(account, raw, upstream_model)
             async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=None) as client:
                 async with client.stream("POST", url, headers=headers, content=packed) as response:
-                    last_status = response.status_code
                     if response.status_code >= 400:
-                        text = (await response.aread()).decode("utf-8", errors="replace")[:400]
-                        auth_manager.mark_account_failure(account["id"], response.status_code)
-                        last_error = f"data: {json.dumps({'error': {'message': text}}, ensure_ascii=False)}\n\n".encode()
-                        if response.status_code not in RETRYABLE_STATUS:
-                            yield last_error
-                            _log(api_key_info, account, model_name, True, 0, 0, 0, "error", response.status_code, text, t0)
-                            return
-                        continue
-                    auth_manager.mark_account_success(account["id"])
-                    async for line in response.aiter_lines():
-                        if not line:
-                            continue
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        env_err = envelope_error(data)
-                        if env_err:
-                            last_error = f"data: {json.dumps({'error': {'message': env_err}}, ensure_ascii=False)}\n\n".encode()
-                            if not output_started:
-                                yield last_error
-                            _log(api_key_info, account, model_name, True, 0, 0, 0, "error", 400, env_err, t0)
-                            return
-                        outer_usage, outer_finish = usage_from_payload(data)
-                        if outer_usage:
-                            usage.update(outer_usage)
-                        if outer_finish:
-                            finish = outer_finish
-                        for inner in unwrap_sse_payload(data):
-                            inner_usage, inner_finish = usage_from_payload(inner)
-                            if inner_usage:
-                                usage.update(inner_usage)
-                            if inner_finish:
-                                finish = inner_finish
-                            output_started = True
-                            yield f"data: {inner}\n\n".encode("utf-8")
+                        failure = _error_detail(await _read_error_body(response), status=response.status_code, secrets=secrets)
+                    else:
+                        async for line in response.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                saw_terminal = True
+                                continue
+                            failure = _error_detail(data, secrets=secrets)
+                            if failure is not None:
+                                break
+                            try:
+                                outer = json.loads(data)
+                            except json.JSONDecodeError:
+                                outer = None
+                            if isinstance(outer, dict) and str(outer.get("body") or "").strip() == "[DONE]":
+                                saw_terminal = True
+                                continue
+                            outer_usage, outer_finish = usage_from_payload(data)
+                            if outer_usage:
+                                usage.update(outer_usage)
+                            if outer_finish:
+                                finish = outer_finish
+                                saw_terminal = True
+                            inners = unwrap_sse_payload(data, check_error=False)
+                            if not inners and data not in {"{}", "null"}:
+                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                break
+                            for inner in inners:
+                                try:
+                                    item = json.loads(inner)
+                                except json.JSONDecodeError:
+                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                    break
+                                if not isinstance(item, dict):
+                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                    break
+                                inner_usage, inner_finish = usage_from_payload(inner)
+                                if inner_usage:
+                                    usage.update(inner_usage)
+                                if inner_finish:
+                                    finish = inner_finish
+                                    saw_terminal = True
+                                choices = item.get("choices") if isinstance(item.get("choices"), list) else []
+                                choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                                message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                                calls = delta.get("tool_calls") or message.get("tool_calls") or []
+                                valid = bool(delta.get("content") or delta.get("reasoning_content") or calls)
+                                if valid or inner_finish:
+                                    saw_valid = saw_valid or valid
+                                    output_started = output_started or valid
+                                    yield f"data: {inner}\n\n".encode("utf-8")
+                            if failure is not None:
+                                break
+            if failure is None and (not saw_valid or not saw_terminal):
+                status = 502 if output_started else 503
+                failure = _error_detail("Malformed upstream stream", status=status, secrets=secrets)
+            if failure is not None:
+                status, last_detail = failure
+                invalid_input = _invalid_input(last_detail)
+                if not invalid_input:
+                    auth_manager.mark_account_failure(account["id"], status)
+                retry = status in RETRYABLE_STATUS and not invalid_input and not output_started
+                if not retry:
+                    _log(api_key_info, account, model_name, True, *token_counts(usage), "error",
+                         status, last_detail["error"]["message"], t0, usage=usage)
+                    break
+                continue
+            auth_manager.mark_account_success(account["id"])
             prompt_t = int(usage.get("prompt_tokens") or 0)
             completion_t = int(usage.get("completion_tokens") or 0)
             total_t = int(usage.get("total_tokens") or (prompt_t + completion_t))
@@ -561,16 +850,27 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                 yield b"data: [DONE]\n\n"
             return
         except (httpx.HTTPError, EncodeError) as exc:
+            status = 502 if output_started else 503
+            _, last_detail = _error_detail({"message": str(exc)}, status=status, secrets=secrets)
             if output_started:
                 _log(api_key_info, account, model_name, True, *token_counts(usage),
-                     "error", 502, str(exc).strip() or type(exc).__name__, t0, usage=usage)
-                return
-            auth_manager.mark_account_failure(account["id"], 503)
-            last_error = f"data: {json.dumps({'error': {'message': str(exc)[:240]}}, ensure_ascii=False)}\n\n".encode()
-            last_status = 503
-            continue
-    yield last_error
-    _log(api_key_info, None, model_name, True, 0, 0, 0, "error", last_status, "stream failed", time.time())
+                     "error", status, last_detail["error"]["message"], t0, usage=usage)
+                break
+            auth_manager.mark_account_failure(account["id"], status)
+        except rate_limiter.RateLimitError:
+            raise
+        except Exception:
+            status = 502 if output_started else 503
+            _, last_detail = _error_detail("Upstream request failed", status=status, secrets=secrets)
+            if output_started:
+                _log(api_key_info, account, model_name, True, *token_counts(usage),
+                     "error", status, last_detail["error"]["message"], t0, usage=usage)
+                break
+            auth_manager.mark_account_failure(account["id"], status)
+    else:
+        _log(api_key_info, None, model_name, True, 0, 0, 0, "error",
+             last_detail["error"]["status"], "stream failed", time.time())
+    yield f"data: {json.dumps(last_detail)}\n\n".encode("utf-8")
 
 
 async def test_chat(account: dict, model: str = "qwork-advanced", prompt: str = "ping") -> dict:
@@ -581,40 +881,36 @@ async def test_chat(account: dict, model: str = "qwork-advanced", prompt: str = 
         "max_tokens": 64,
     }
     t0 = time.time()
-    body, raw, upstream_model = build_body(payload)
+    _body, raw, upstream_model = build_body(payload)
+    secrets = (str(account.get("access_token") or ""), str(account.get("refresh_token") or ""))
     try:
         url, headers, packed = _packed_request(account, raw, upstream_model)
         chunks: list[dict] = []
         async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=45.0) as client:
             async with client.stream("POST", url, headers=headers, content=packed) as response:
-                status = response.status_code
-                if status >= 400:
-                    text = (await response.aread()).decode("utf-8", errors="replace")[:400]
-                    return {
-                        "ok": False,
-                        "status_code": status,
-                        "duration_ms": int((time.time() - t0) * 1000),
-                        "message": text,
-                    }
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    env_err = envelope_error(data)
-                    if env_err:
-                        return {
-                            "ok": False,
-                            "status_code": 400,
-                            "duration_ms": int((time.time() - t0) * 1000),
-                            "message": env_err,
-                        }
-                    for inner in unwrap_sse_payload(data):
-                        try:
-                            chunks.append(json.loads(inner))
-                        except json.JSONDecodeError:
+                failure = None
+                if response.status_code >= 400:
+                    failure = _error_detail(await _read_error_body(response), status=response.status_code, secrets=secrets)
+                else:
+                    async for line in response.aiter_lines():
+                        if not line.startswith("data:"):
                             continue
+                        data = line[5:].strip()
+                        failure = _error_detail(data, secrets=secrets)
+                        if failure is not None:
+                            break
+                        for inner in unwrap_sse_payload(data, check_error=False):
+                            try:
+                                chunks.append(json.loads(inner))
+                            except json.JSONDecodeError:
+                                continue
+        if failure is not None:
+            status, detail = failure
+            return {"ok": False, "status_code": status, "duration_ms": int((time.time() - t0) * 1000),
+                    "message": detail["error"]["message"]}
     except httpx.HTTPError as exc:
-        return {"ok": False, "status_code": 0, "duration_ms": int((time.time() - t0) * 1000), "message": str(exc)[:240]}
+        return {"ok": False, "status_code": 0, "duration_ms": int((time.time() - t0) * 1000),
+                "message": _error_field(str(exc), 240, secrets)}
     aggregated = _aggregate(chunks, upstream_model)
     message_obj = ((aggregated.get("choices") or [{}])[0].get("message") or {})
     message = message_obj.get("content") or message_obj.get("reasoning_content") or ""
