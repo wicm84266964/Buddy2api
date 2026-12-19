@@ -17,6 +17,7 @@ import providers
 import responses
 import routing
 import rate_limiter
+from provider_capabilities import supports_images
 from streaming import ClosingStream, close_stream
 from reasoning_controls import normalize_chat_reasoning
 from model_capacity import clamp_output_tokens
@@ -359,7 +360,7 @@ def _tool_ids(item):
     return ids - {None, ""}
 
 
-def _trim_history(payload: dict, key: str, limit: int) -> list:
+def _trim_history(payload: dict, key: str, limit: int, *, estimate=estimate_prompt_tokens) -> list:
     """Only cut at user boundaries; never split a call from its results."""
     items = payload[key]
     removed_ids = set()
@@ -369,7 +370,7 @@ def _trim_history(payload: dict, key: str, limit: int) -> list:
             tail = items[index:]
             if not any(removed_ids & _tool_ids(entry) for entry in tail):
                 payload[key] = instructions + tail
-                if estimate_prompt_tokens(payload) <= limit:
+                if estimate(payload) <= limit:
                     break
         if _is_system_item(item):
             instructions.append(item)
@@ -378,19 +379,23 @@ def _trim_history(payload: dict, key: str, limit: int) -> list:
     return payload[key]
 
 
-def trim_codex_prompt(payload: dict, channel: str, model: str) -> dict:
+class _CodexPromptTooLong(HTTPException):
+    """Local preflight failure; another Responses hop may have a different budget."""
+
+
+def trim_codex_prompt(payload: dict, channel: str, model: str, *, estimate=estimate_prompt_tokens) -> dict:
     """Trim old Codex history so the current turn can continue."""
     limit, window = codex_prompt_limit(channel, model)
-    if estimate_prompt_tokens(payload) <= limit:
+    if estimate(payload) <= limit:
         return payload
     trimmed = copy.deepcopy(payload)
     if isinstance(trimmed.get("input"), list):
-        _trim_history(trimmed, "input", limit)
+        _trim_history(trimmed, "input", limit, estimate=estimate)
     elif isinstance(trimmed.get("messages"), list):
-        _trim_history(trimmed, "messages", limit)
-    if estimate_prompt_tokens(trimmed) <= limit:
+        _trim_history(trimmed, "messages", limit, estimate=estimate)
+    if estimate(trimmed) <= limit:
         return trimmed
-    raise HTTPException(
+    raise _CodexPromptTooLong(
         status_code=400,
         detail={
             "error": {
@@ -404,6 +409,26 @@ def trim_codex_prompt(payload: dict, channel: str, model: str) -> dict:
             }
         },
     )
+
+
+def _estimate_responses_chat_prompt(payload: dict) -> int:
+    """Budget rendered image parts as vision inputs, not as URL/Base64 text."""
+    tokens = _estimate_value({key: value for key, value in payload.items() if key != "messages"})
+    tokens += _estimate_text_tokens("messages")
+    for msg in payload["messages"]:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            tokens += _estimate_value(msg)
+            continue
+        tokens += _estimate_value({**msg, "content": None})
+        for part in content:
+            if part.get("type") == "image_url":
+                # Dimensions and provider-specific tokenization are unknown here.
+                # Reserve per image, including remote images, rather than charging its encoding.
+                tokens += 256 if part["image_url"].get("detail") == "low" else 1024
+            else:
+                tokens += _estimate_value(part)
+    return max(1, tokens)
 
 
 def dispatch_payload(payload: dict, inner: str) -> dict:
@@ -490,6 +515,46 @@ def _error_code(detail):
     return error.get("code") if isinstance(error, dict) else None
 
 
+_RESPONSES_RETRYABLE_STATUSES = (429, 500, 502, 503, 504)
+_RESPONSES_RETRYABLE_ERRORS = (
+    "local_rate_limit", "rate_limit_error", "rate_limit_exceeded",
+    "channel_unavailable", "upstream_error", "upstream_timeout",
+)
+_RESPONSES_REQUEST_ERRORS = (
+    "invalid_request_error", "authentication_error", "permission_error",
+    "invalid_prompt", "invalid_api_key", "permission_denied",
+    "invalid_parameter", "missing_required_parameter", "unsupported_parameter",
+    "invalid_image", "invalid_image_format", "invalid_base64_image",
+    "invalid_image_url", "image_too_large", "image_too_small", "image_parse_error",
+    "image_content_policy_violation", "invalid_image_mode", "image_file_too_large",
+    "unsupported_image_media_type", "empty_image_file", "failed_to_download_image",
+    "image_file_not_found",
+)
+
+
+def _error_code_and_type(detail):
+    error = detail.get("error") if isinstance(detail, dict) else None
+    return (error.get("code"), error.get("type")) if isinstance(error, dict) else (None, None)
+
+
+def _qoder_request_rejected(channel, status, detail) -> bool:
+    return channel in {"qoder", "qoder-i"} and (
+        status in (400, 422) or any(value in _RESPONSES_REQUEST_ERRORS for value in _error_code_and_type(detail))
+    )
+
+
+def _responses_error_is_retryable(status, detail) -> bool:
+    code, kind = _error_code_and_type(detail)
+    # Explicit request errors outrank generic upstream labels. Likewise, a
+    # reported client rejection must not be retried just because it is upstream.
+    if code in _RESPONSES_REQUEST_ERRORS or kind in _RESPONSES_REQUEST_ERRORS:
+        return False
+    if isinstance(status, int) and 400 <= status < 500:
+        return status == 429
+    return (status in _RESPONSES_RETRYABLE_STATUSES
+            or code in _RESPONSES_RETRYABLE_ERRORS or kind in _RESPONSES_RETRYABLE_ERRORS)
+
+
 async def _peek_stream(stream) -> tuple[bool, dict | None, list, object]:
     """Peek the first chunk, preserving any structured error for failover."""
     ait = stream.__aiter__()
@@ -512,16 +577,18 @@ async def _peek_stream(stream) -> tuple[bool, dict | None, list, object]:
 
 
 def _replay(first: list, rest, account: dict | None = None):
-    """Pin upstream operations without carrying a ContextVar token over yield."""
+    """Replay buffered chunks, optionally resuming the pinned upstream iterator."""
     return ClosingStream(
         _replay_chunks(first, rest, account),
-        on_close=lambda: _close_stream(rest, account),
+        on_close=(lambda: _close_stream(rest, account)) if rest is not None else None,
     )
 
 
 async def _replay_chunks(first, rest, account):
     for chunk in first:
         yield chunk
+    if rest is None:
+        return
     iterator = rest.__aiter__()
     while True:
         with auth_manager.pinned_account(account) if account is not None else nullcontext():
@@ -685,8 +752,11 @@ async def _close_stream(stream, account: dict | None = None) -> None:
 
 
 async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | None,
-                              queue: list[tuple[str, dict]]) -> tuple:
+                              queue: list[tuple[str, dict]], payload_factory=None) -> tuple:
     """Shared Chat/Responses failover; admission and daily reservation run once."""
+    # Only the Responses bridge supplies a per-hop payload factory. Keep the
+    # legacy Chat retry policy except for deterministic Qoder rejections.
+    is_responses = payload_factory is not None
     _, base = _namespaced(name)
     if not _cross_channel_failover_enabled():
         bound = BindResult(channel=queue[0][0], inner=base, original=name)
@@ -695,7 +765,8 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             # The provider owns account selection here, so the context layer
             # cannot guarantee a retry on the account that rejected the request.
             info["_no_context_retry"] = True
-        result = await _chat_after_bind_no_echo(bound, payload, info)
+        hop_payload = payload_factory(queue[0][0], base) if payload_factory else payload
+        result = await _chat_after_bind_no_echo(bound, hop_payload, info)
         return await echo_original(result, name)
 
     last_error = None
@@ -711,17 +782,26 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
         stream = None
         try:
             with auth_manager.pinned_account(account):
-                result = await _chat_after_bind_no_echo(sub, payload, api_key_info)
+                try:
+                    hop_payload = payload_factory(channel, base) if payload_factory else payload
+                except _CodexPromptTooLong as exc:
+                    # No dispatch happened. A later hop may render a smaller prompt.
+                    last_error = ("error", (exc.status_code, exc.detail))
+                    continue
+                result = await _chat_after_bind_no_echo(sub, hop_payload, api_key_info)
                 if result[0] == "stream":
                     stream = result[1]
                     is_error, detail, first, rest = await _peek_stream(stream)
         except Exception as exc:  # a broken hop must not end the walk
             if stream is not None:
                 await _close_stream(stream, account)
-            result = ("error", (502, {
-                "error": {"message": str(exc)[:200] or "dispatch failed",
-                          "type": "upstream_error", "code": "upstream_error",
-                          "channel": channel}}))
+            if is_responses and isinstance(exc, HTTPException):
+                result = ("error", (exc.status_code, exc.detail))
+            else:
+                result = ("error", (502, {
+                    "error": {"message": "dispatch failed",
+                              "type": "upstream_error", "code": "upstream_error",
+                              "channel": channel}}))
         except BaseException:
             if stream is not None:
                 await _close_stream(stream, account)
@@ -731,7 +811,12 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             auth_manager.note_dispatched_account(account)
             return await echo_original(result, name)
         if kind == "error":
-            if result[1][0] not in (429, 503) and _error_code(result[1][1]) == "context_length_exceeded":
+            status, detail = result[1]
+            if _error_code(detail) == "context_length_exceeded":
+                if status not in (429, 503):
+                    return result
+            elif (_qoder_request_rejected(channel, status, detail)
+                  or (is_responses and not _responses_error_is_retryable(status, detail))):
                 return result
             last_error = result
             continue
@@ -739,18 +824,23 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             if is_error:
                 if _error_code(detail) == "context_length_exceeded":
                     return ("stream", _replay(first, rest, account))
+                status = (detail or {}).get("error", {}).get("status")
+                await _close_stream(rest, account)
+                # An empty stream is a failed hop; a terminal error frame is
+                # replayed without holding or resuming the failed upstream.
+                if detail is not None and (_qoder_request_rejected(channel, status, detail)
+                                           or (is_responses and not _responses_error_is_retryable(status, detail))):
+                    return ("stream", _replay(first, None))
                 last_error = ("error", (502, {
                     "error": {"message": f"account '{hop}' failed",
                               "type": "channel_unavailable", "code": "channel_unavailable",
                               "channel": channel}}))
                 # A local queue timeout is a 429, not an upstream outage. Keep
                 # its actionable detail if every candidate is busy.
-                status = (detail or {}).get("error", {}).get("status")
                 if status in (429, 503):
                     last_error = ("error", (status, detail))
                 if _error_code(detail) == "local_rate_limit":
                     last_error = ("error", (429, detail))
-                await _close_stream(rest, account)
                 continue
             auth_manager.note_dispatched_account(account)
             return ("stream", _rewrite_stream_model(_replay(first, rest, account), name))
@@ -801,19 +891,20 @@ async def responses_after_name(
         return _no_account_error()
     if after_queue is not None:
         await after_queue(queue)
-    channel = queue[0][0]
-    if api_key_info and api_key_info.get("client_type") == "codex":
+    canonical = copy.deepcopy(payload)
+    responses._maybe_dump("responses_request_raw", canonical)
+
+    def make_chat_payload(channel: str, model: str) -> dict:
         provider = providers.get_provider(channel)
-        resolved = provider.translate_model(base) if provider else base
-        payload = trim_codex_prompt(payload, channel, resolved)
-    dispatch = dispatch_payload(payload, base)
+        resolved = provider.translate_model(model) if provider else model
+        rendered = responses.responses_to_chat(canonical, supports_images=supports_images(channel, resolved))
+        rendered["model"] = resolved
+        if api_key_info and api_key_info.get("client_type") == "codex":
+            rendered = trim_codex_prompt(rendered, channel, resolved, estimate=_estimate_responses_chat_prompt)
+        responses._maybe_dump("responses_request_chat", rendered)
+        # Some converted fields (e.g. tool schemas) still reference the source.
+        return copy.deepcopy(rendered)
 
-    async def chat_handler(chat_payload: dict, _api_key_info: dict | None) -> tuple:
-        return await _walk_account_queue(name, chat_payload, api_key_info, queue)
-
-    result = await responses.proxy_responses(
-        dispatch,
-        api_key_info,
-        chat_handler=chat_handler,
-    )
+    result = await _walk_account_queue(name, canonical, api_key_info, queue, payload_factory=make_chat_payload)
+    result = responses.map_chat_result(result, name, canonical)
     return await echo_original(result, name)

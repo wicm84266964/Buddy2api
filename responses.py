@@ -8,6 +8,7 @@ Codex 从 2026.2 起强制要求 wire_api="responses"，不再支持 chat/comple
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -44,6 +45,18 @@ _RESPONSE_ERROR_CODES = frozenset({
     "failed_to_download_image",
     "image_file_not_found",
 })
+_RESPONSE_ERROR_MESSAGE_LIMIT = 500
+_RESPONSE_ERROR_REDACTED = "[redacted]"
+_RESPONSE_ERROR_DATA_URL = re.compile(r'''(?i)\bdata:[^\s<>"']+''')
+_RESPONSE_ERROR_URL = re.compile(r'''(?i)\b(?:https?|wss?|ftp)://[^\s<>"']+''')
+_RESPONSE_ERROR_AUTH = re.compile(
+    r'''(?i)(\b(?:authorization|access[\s_-]*token|api[\s_-]*key)\b\s*[:=]\s*)'''
+    r'''(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)'''
+)
+_RESPONSE_ERROR_BEARER = re.compile(r'''(?i)\bBearer\s+[^\s,;}\]]+''')
+_RESPONSE_ERROR_BASE64 = re.compile(
+    r'''(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])'''
+)
 
 
 def _redact_debug_value(value, *, include_content: bool = False):
@@ -150,14 +163,14 @@ def _structured_output_instruction(response_format: dict) -> Optional[str]:
     return "\n".join(parts)
 
 
-def responses_to_chat(resp_payload: dict) -> dict:
+def responses_to_chat(resp_payload: dict, *, supports_images: bool = False) -> dict:
     """
     将 Responses API 请求转换为 Chat Completions 请求。
-    
+
     Responses 请求结构:
       model, input[], instructions, tools[], stream, temperature,
       max_output_tokens, reasoning.effort, text.format
-    
+
     Chat 请求结构:
       model, messages[], tools[], stream, temperature, max_tokens,
       response_format
@@ -167,7 +180,7 @@ def responses_to_chat(resp_payload: dict) -> dict:
     # instructions → system message
     instructions = resp_payload.get("instructions")
     if instructions:
-        inst_content = _flatten_content(instructions)
+        inst_content = _flatten_content(instructions, supports_images=supports_images)
         if inst_content:
             messages.append({"role": "system", "content": inst_content})
 
@@ -184,7 +197,7 @@ def responses_to_chat(resp_payload: dict) -> dict:
     if isinstance(inp, list):
         pending_tool_calls = []
         for item in inp:
-            chat_msg = _input_item_to_chat_message(item)
+            chat_msg = _input_item_to_chat_message(item, supports_images=supports_images)
             if not chat_msg:
                 continue
 
@@ -289,85 +302,192 @@ def responses_to_chat(resp_payload: dict) -> dict:
     return chat_payload
 
 
-def _input_item_to_chat_message(item) -> Optional[dict]:
-    """将单个 input item 转换为 Chat message。"""
+_IMAGE_PLACEHOLDER = "[image omitted]"
+_UNSUPPORTED_CONTENT_PLACEHOLDER = "[unsupported content]"
+_TEXT_PART_TYPES = ("input_text", "output_text", "text")
+_IMAGE_PART_TYPES = ("input_image", "image_url", "image")
+
+
+_TOOL_STRING_LIMIT = 4096
+_TOOL_TEXT_LIMIT = 16 * 1024
+_TOOL_JSON_DEPTH_LIMIT = 32
+_DATA_URL = re.compile(
+    r'''data:(?:(?=image)|(?:[\w.+!#$&^%-]+/[\w.+!#$&^%-]+)?(?:;[^,\s"'<>]*)?,)[^\s"'<>]*''',
+    re.IGNORECASE | re.ASCII,
+)
+# Also recognize common 64–76 character line wrapping in bare Base64. A
+# delimiter-aware 64-character token threshold catches short image outputs
+# without matching a token embedded in a longer alphanumeric identifier.
+_LONG_BASE64 = re.compile(
+    r"^(?:[A-Za-z0-9+/_-]{64,76}\r?\n){3,}[A-Za-z0-9+/_-]{1,76}={0,2}(?=\r?$)"
+    r"|(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{64,}={0,2}(?![A-Za-z0-9+/_-])",
+    re.MULTILINE,
+)
+_TOOL_OUTPUT_TRUNCATED = "[tool output truncated]"
+
+
+def _scrub_tool_text(text: str) -> str:
+    text = _DATA_URL.sub("[data omitted]", text)
+    text = _LONG_BASE64.sub("[base64 omitted]", text)
+    return text if len(text) <= _TOOL_STRING_LIMIT else text[:_TOOL_STRING_LIMIT - 1] + "…"
+
+
+def _safe_json_text(value) -> str:
+    """Write compact, scrubbed JSON without building an unbounded serialized result."""
+    def encode(item, depth):
+        if isinstance(item, (dict, list)) and depth >= _TOOL_JSON_DEPTH_LIMIT:
+            yield json.dumps(_TOOL_OUTPUT_TRUNCATED)
+        elif isinstance(item, dict):
+            yield "{"
+            for i, (key, child) in enumerate(item.items()):
+                if i:
+                    yield ","
+                yield json.dumps(_scrub_tool_text(str(key)), ensure_ascii=False)
+                yield ":"
+                yield from encode(child, depth + 1)
+            yield "}"
+        elif isinstance(item, list):
+            yield "["
+            for i, child in enumerate(item):
+                if i:
+                    yield ","
+                yield from encode(child, depth + 1)
+            yield "]"
+        else:
+            if isinstance(item, str):
+                item = _scrub_tool_text(item)
+            yield json.dumps(item, ensure_ascii=False)
+
+    size, pieces = 0, []
+    for piece in encode(value, 0):
+        size += len(piece)
+        if size > _TOOL_TEXT_LIMIT:
+            return _TOOL_OUTPUT_TRUNCATED
+        pieces.append(piece)
+    return "".join(pieces)
+
+
+def _is_tool_content_part(value) -> bool:
+    # Tool outputs may be arbitrary JSON: a type tag alone is not a content part.
+    if not isinstance(value, dict):
+        return False
+    kind = value.get("type")
+    if kind in _TEXT_PART_TYPES:
+        return isinstance(value.get("text"), str)
+    return kind in _IMAGE_PART_TYPES and _image_part(value) is not None
+
+
+def _image_part(value: dict) -> Optional[dict]:
+    source = value.get("image_url", value.get("image"))
+    if isinstance(source, dict):
+        url, detail = source.get("url"), source.get("detail")
+    else:
+        url, detail = source, value.get("detail")
+    if not isinstance(url, str) or not url:
+        return None
+    image_url = {"url": url}
+    if detail is not None:
+        image_url["detail"] = detail
+    return {"type": "image_url", "image_url": image_url}
+
+
+def _content_parts(content, *, supports_images: bool) -> tuple[list[dict], bool]:
+    if isinstance(content, str):
+        return ([{"type": "text", "text": content}], False)
+    if isinstance(content, dict):
+        kind = content.get("type", "")
+        if kind in _IMAGE_PART_TYPES:
+            image = _image_part(content) if supports_images else None
+            if image is not None:
+                return ([image], True)
+            return ([{"type": "text", "text": _IMAGE_PLACEHOLDER}], False)
+        if (kind in _TEXT_PART_TYPES or not kind) and isinstance(content.get("text"), str):
+            return ([{"type": "text", "text": content["text"]}], False)
+        return ([{"type": "text", "text": _UNSUPPORTED_CONTENT_PLACEHOLDER}], False)
+    if isinstance(content, list):
+        parts, has_image = [], False
+        for item in content:
+            item_parts, item_image = _content_parts(item, supports_images=supports_images)
+            parts.extend(item_parts)
+            has_image = has_image or item_image
+        return parts, has_image
+    if content is None:
+        return [], False
+    return ([{"type": "text", "text": str(content)}], False)
+
+
+def _flatten_content(content, *, supports_images: bool = False):
+    parts, has_image = _content_parts(content, supports_images=supports_images)
+    if supports_images and has_image:
+        return parts
+    return "\n".join(part.get("text", _IMAGE_PLACEHOLDER) for part in parts)
+
+
+def _tool_output_content(output, *, supports_images: bool):
+    if _is_tool_content_part(output):
+        source = [output]
+    # A valid part identifies a content list even when other entries are unsupported.
+    elif isinstance(output, list) and any(_is_tool_content_part(item) for item in output):
+        source = output
+    elif isinstance(output, (dict, list)):
+        return _safe_json_text(output)
+    else:
+        return _scrub_tool_text(output if isinstance(output, str) else str(output))
+
+    parts = []
+    has_image = False
+    remaining = _TOOL_TEXT_LIMIT - len(_TOOL_OUTPUT_TRUNCATED) - 1
+    for item in source:
+        if not _is_tool_content_part(item):
+            text = _UNSUPPORTED_CONTENT_PLACEHOLDER
+        elif item["type"] in _IMAGE_PART_TYPES:
+            image = _image_part(item) if supports_images else None
+            if image is not None:
+                parts.append(image)
+                has_image = True
+                continue
+            text = _IMAGE_PLACEHOLDER
+        elif remaining >= 0:
+            text = _scrub_tool_text(item["text"])
+        else:
+            continue
+        if remaining >= 0:
+            remaining -= len(text) + 1  # Include the separator used in the plain-text form.
+            if remaining >= 0:
+                parts.append({"type": "text", "text": text})
+            else:
+                parts.append({"type": "text", "text": _TOOL_OUTPUT_TRUNCATED})
+                if not supports_images:
+                    break
+    if has_image:
+        return parts
+    return "\n".join(part["text"] for part in parts)
+
+
+def _input_item_to_chat_message(item, *, supports_images: bool = False) -> Optional[dict]:
     if not isinstance(item, dict):
         return None
-
     kind = item.get("type", "")
-
     if kind == "message":
-        role = item.get("role", "user")
-        # Codex 可能发送 "developer" 角色，映射为 system
-        if role == "developer":
-            role = "system"
-        content = _flatten_content(item.get("content"))
-        msg = {"role": role, "content": content}
+        role = "system" if item.get("role", "user") == "developer" else item.get("role", "user")
+        msg = {"role": role, "content": _flatten_content(item.get("content"), supports_images=supports_images)}
         if item.get("name"):
             msg["name"] = item["name"]
         return msg
-
-    elif kind == "function_call_output":
-        call_id = item.get("call_id", "")
-        output = item.get("output", "")
-        if isinstance(output, dict):
-            output = json.dumps(output)
-        return {"role": "tool", "tool_call_id": call_id, "content": str(output)}
-
-    elif kind == "function_call":
-        # 历史 function_call in input（罕见，保留）
-        return {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{
-                "id": item.get("call_id", item.get("id", "")),
-                "type": "function",
-                "function": {
-                    "name": item.get("name", ""),
-                    "arguments": json.dumps(item.get("arguments", {})) if isinstance(item.get("arguments"), dict) else str(item.get("arguments", "")),
-                },
-            }],
-        }
-
-    elif kind == "reasoning":
-        # reasoning items 没有直接的 chat 对等物，跳过
+    if kind == "function_call_output":
+        content = _tool_output_content(item.get("output", ""), supports_images=supports_images)
+        return {"role": "tool", "tool_call_id": item.get("call_id", ""), "content": content}
+    if kind == "function_call":
+        args = item.get("arguments", {})
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": item.get("call_id", item.get("id", "")), "type": "function",
+            "function": {"name": item.get("name", ""), "arguments": json.dumps(args) if isinstance(args, dict) else str(args)},
+        }]}
+    if kind == "reasoning":
         return None
+    content = _flatten_content(item.get("content"), supports_images=supports_images)
+    return {"role": "user", "content": content} if content else None
 
-    else:
-        # 未知类型：尝试作为 user message 处理
-        content = _flatten_content(item.get("content"))
-        if content:
-            return {"role": "user", "content": content}
-        return None
-
-
-def _flatten_content(content) -> str:
-    """展平 content 字段：字符串直接返回，数组取 text，对象取字符串。"""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for p in content:
-            if isinstance(p, str):
-                parts.append(p)
-            elif isinstance(p, dict):
-                pt = p.get("type", "")
-                if pt in ("input_text", "output_text", "text"):
-                    parts.append(str(p.get("text", "")))
-                elif pt == "image_url" or pt == "input_image":
-                    url = p.get("image_url", "")
-                    url_str = url.get("url", "") if isinstance(url, dict) else str(url)
-                    parts.append(f"[image: {url_str}]")
-                elif pt == "file":
-                    parts.append("[file]")
-                else:
-                    parts.append(str(p.get("text", p)))
-        return "\n".join(parts)
-    if isinstance(content, dict):
-        return str(content.get("text", str(content)))
-    return str(content)
 
 # Chat → Responses 响应映射（非流式）
 # ============================================================
@@ -395,6 +515,22 @@ def _responses_usage(usage: dict) -> dict:
     return result
 
 
+def _safe_response_error_message(message, default: str = "The upstream response failed.") -> str:
+    """Return bounded, non-sensitive text suitable for a Responses error event."""
+    if not isinstance(message, str) or not message:
+        message = default
+    message = _RESPONSE_ERROR_DATA_URL.sub(_RESPONSE_ERROR_REDACTED, message)
+    message = _RESPONSE_ERROR_URL.sub(_RESPONSE_ERROR_REDACTED, message)
+    message = _RESPONSE_ERROR_AUTH.sub(r"\1" + _RESPONSE_ERROR_REDACTED, message)
+    message = _RESPONSE_ERROR_BEARER.sub(_RESPONSE_ERROR_REDACTED, message)
+    message = _RESPONSE_ERROR_BASE64.sub(_RESPONSE_ERROR_REDACTED, message)
+    if len(message) > _RESPONSE_ERROR_MESSAGE_LIMIT:
+        # Do not expose a partial response body: even a bounded prefix may
+        # contain an arbitrary secret or exception detail.
+        return default
+    return message
+
+
 def _response_error(error: Optional[dict]) -> Optional[dict]:
     if not error:
         return None
@@ -405,7 +541,7 @@ def _response_error(error: Optional[dict]) -> Optional[dict]:
         code = "invalid_prompt"
     return {
         "code": code if code in _RESPONSE_ERROR_CODES else "server_error",
-        "message": str(error.get("message") or "The upstream response failed."),
+        "message": _safe_response_error_message(error.get("message")),
     }
 
 
@@ -755,9 +891,13 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                     message = upstream_error.get("message") or "The upstream stream failed."
                     code = upstream_error.get("code") or upstream_error.get("type") or "upstream_error"
                 else:
-                    message = str(upstream_error)
+                    # Do not stringify arbitrary upstream objects: their repr/str can
+                    # contain a response body, credentials, or a private URL.
+                    message = "The upstream stream failed."
                     code = "upstream_error"
-                stream_error = {"code": str(code), "message": str(message)[:500]}
+                if not isinstance(message, str):
+                    message = "The upstream stream failed."
+                stream_error = {"code": str(code), "message": message}
                 break
 
             response_model = chunk.get("model") or response_model
@@ -980,15 +1120,15 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                         )
             if stream_error:
                 break
-    except (UnicodeDecodeError, TypeError, ValueError) as exc:
+    except (UnicodeDecodeError, TypeError, ValueError):
         stream_error = {
             "code": "upstream_stream_error",
-            "message": f"Unable to decode the upstream SSE stream: {exc}",
+            "message": "Unable to decode the upstream SSE stream",
         }
-    except Exception as exc:
+    except Exception:
         stream_error = {
             "code": "upstream_stream_error",
-            "message": f"The upstream SSE stream failed: {exc}",
+            "message": "The upstream SSE stream failed",
         }
     finally:
         await close_stream(data_stream)
@@ -1086,24 +1226,29 @@ async def proxy_responses(
     api_key_info: Optional[dict] = None,
     *,
     chat_handler=None,
+    supports_images: bool = False,
 ) -> tuple:
     """
     主代理函数 — Responses API 版本。
-    
+
     返回:
       - ("stream", async_generator)  流式响应
       - ("json", dict)               非流式响应
       - ("error", (status_code, detail)) 错误
     """
     # 1. 转换为 Chat Completions 格式
-    chat_payload = responses_to_chat(resp_payload)
+    chat_payload = responses_to_chat(resp_payload, supports_images=supports_images)
     _maybe_dump("responses_request_raw", resp_payload)
     _maybe_dump("responses_request_chat", chat_payload)
 
     # 2. 调用现有 proxy
     handler = chat_handler or proxy.proxy_chat_completions
     result = await handler(chat_payload, api_key_info)
-    
+    return map_chat_result(result, chat_payload.get("model", "auto"), resp_payload)
+
+
+def map_chat_result(result: tuple, model: str, resp_payload: dict) -> tuple:
+    """Translate a Chat result back to Responses without rendering the request again."""
     if result[0] == "error":
         status, detail = result[1]
         if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
@@ -1112,15 +1257,13 @@ async def proxy_responses(
                     **detail["error"], "code": "rate_limit_exceeded",
                 }}))
         return result
-    
-    model = chat_payload.get("model", "auto")
-    
+
     if result[0] == "json":
         # 非流式: 映射响应
         chat_resp = result[1]
         resp = chat_response_to_responses(chat_resp, model, resp_payload)
         return ("json", resp)
-    
+
     elif result[0] == "stream":
         # 流式: 映射事件
         chat_gen = result[1]

@@ -74,15 +74,29 @@ def _device_info(account: dict) -> dict:
     }
 
 
-def _device_proof(refresh_token: str, private_pem: str) -> dict:
+def _load_device_key(private_pem: str):
+    try:
+        key = serialization.load_pem_private_key(private_pem.encode("utf-8"), password=None)
+    except (TypeError, ValueError) as exc:
+        raise TraeWorkAuthError("TraeWork device key is invalid") from exc
+    if not isinstance(key, ec.EllipticCurvePrivateKey):
+        raise TraeWorkAuthError("TraeWork device key is not ECDSA")
+    return key
+
+
+def _device_public_key_pem(key: ec.EllipticCurvePrivateKey) -> str:
+    return key.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+
+
+def _device_proof(refresh_token: str, key: ec.EllipticCurvePrivateKey) -> dict:
     timestamp = int(time.time())
     nonce = os.urandom(16).hex()
     material = "\n".join(
         ["POST", EXCHANGE_PATH, CLIENT_ID, refresh_token, str(timestamp), nonce]
     )
-    key = serialization.load_pem_private_key(private_pem.encode("utf-8"), password=None)
-    if not isinstance(key, ec.EllipticCurvePrivateKey):
-        raise TraeWorkAuthError("TraeWork device key is not ECDSA")
     der = key.sign(material.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
     import base64
 
@@ -148,12 +162,16 @@ async def refresh_account(account: dict) -> dict:
     if not private_pem:
         raise TraeWorkAuthError("TraeWork account has no device private key")
     access = str(account.get("access_token") or "")
-    proof = _device_proof(refresh, private_pem)
+    device_public_key = str(extra.get("public_key_pem") or "")
+    device_key = _load_device_key(private_pem)
+    if not device_public_key:
+        device_public_key = _device_public_key_pem(device_key)
+    proof = _device_proof(refresh, device_key)
     body = {
         "ClientID": CLIENT_ID,
         "ClientSecret": "",
         "RefreshToken": refresh,
-        "DeviceInfo": _device_info(account),
+        "DeviceInfo": {**_device_info(account), "DevicePublicKey": device_public_key},
         "DeviceProof": proof,
         "IDEVersion": IDE_VERSION,
     }

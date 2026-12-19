@@ -790,3 +790,117 @@ def test_responses_bridge_accepts_traework_text_sse(isolated_db, traework_enable
     assert not failed
     assert completed
     assert completed[0]["response"]["output"][0]["content"][0]["text"] == "pong"
+
+def test_refresh_derives_missing_device_public_key(isolated_db, monkeypatch):
+    """ExchangeToken receives the standard public key derived from its private key."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from providers.traework import token
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    expected_public_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+    account_id = db.add_account(
+        {
+            "name": "tw",
+            "uid": "tw-key",
+            "provider": "traework",
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expires_at": 9_999_999_999_999,
+            "extra": {
+                "host": "https://api.trae.cn",
+                "device_id": "device",
+                "machine_id": "machine",
+                "public_key_pem": "",
+                "private_key_pem": private_pem,
+            },
+        }
+    )
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            assert json["ClientID"] == token.CLIENT_ID
+            assert json["RefreshToken"] == "old-refresh"
+            assert json["IDEVersion"] == token.IDE_VERSION
+            public_pem = json["DeviceInfo"]["DevicePublicKey"]
+            if public_pem != expected_public_pem:
+                return _JsonResponse(
+                    400,
+                    {"ResponseMetadata": {"Error": {"Message": "{__Message.field}."}}},
+                )
+            loaded_public = serialization.load_pem_public_key(public_pem.encode("ascii"))
+            assert isinstance(loaded_public, ec.EllipticCurvePublicKey)
+            assert loaded_public.public_numbers() == key.public_key().public_numbers()
+            assert set(json["DeviceProof"]) == {"Signature", "Timestamp", "Nonce"}
+            return _JsonResponse(
+                200,
+                {"Result": {"Token": "new-access", "RefreshToken": "new-refresh"}},
+            )
+
+    monkeypatch.setattr(token.httpx, "AsyncClient", FakeClient)
+    fresh = asyncio.run(token.refresh_account(db.get_account(account_id)))
+    assert fresh["access_token"] == "new-access"
+    assert fresh["refresh_token"] == "new-refresh"
+
+
+def test_refresh_preserves_existing_device_public_key(isolated_db, monkeypatch):
+    """An imported non-empty public key is passed through unchanged."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from providers.traework import token
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    supplied_public_pem = "-----BEGIN PUBLIC KEY-----\nsynthetic-existing-key\n-----END PUBLIC KEY-----\n"
+    account_id = db.add_account(
+        {
+            "name": "tw",
+            "uid": "tw-existing-key",
+            "provider": "traework",
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expires_at": 9_999_999_999_999,
+            "extra": {"host": "https://api.trae.cn", "public_key_pem": supplied_public_pem, "private_key_pem": private_pem},
+        }
+    )
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            assert json["DeviceInfo"]["DevicePublicKey"] == supplied_public_pem
+            return _JsonResponse(200, {"Result": {"Token": "new-access"}})
+
+    monkeypatch.setattr(token.httpx, "AsyncClient", FakeClient)
+    fresh = asyncio.run(token.refresh_account(db.get_account(account_id)))
+    assert fresh["access_token"] == "new-access"

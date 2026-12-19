@@ -1574,7 +1574,7 @@ createApp({
           <div class="field"><label>定时续期</label><select :value="s.keepalive_enabled?'on':'off'" @change="s.keepalive_enabled=$event.target.value==='on'"><option value="off">关闭</option><option value="on">开启</option></select><div class="hint">到点后续期全部未禁用账号。CB_GATEWAY_KEEPALIVE=1 可强制开启，=0 强制关闭。</div></div>
           <div class="field"><label>续期时刻</label><input v-model.number="s.keepalive_hour" type="number" min="0" max="23" placeholder="22"/><div class="hint">本地时间的小时，默认 22。只在该小时的前 10 分钟执行一次。</div></div>
           <div class="field"><label>定时领取积分</label><select :value="s.auto_checkin_enabled?'on':'off'" @change="s.auto_checkin_enabled=$event.target.value==='on'"><option value="off">关闭</option><option value="on">开启</option></select><div class="hint">到点后领取支持签到的通道。CB_GATEWAY_AUTO_CHECKIN=1 可强制开启，=0 强制关闭。</div></div>
-          <div class="field"><label>领取时刻</label><input v-model.number="s.auto_checkin_hour" type="number" min="0" max="23" placeholder="9"/><div class="hint">本地时间的小时，默认 9。只在该小时的前 10 分钟执行一次。</div></div>
+          <div class="field"><label>领取时刻</label><input v-model.number="s.auto_checkin_hour" type="number" min="0" max="23" placeholder="9"/><div class="hint">本地时间的小时，默认 9。在该小时的前 10 分钟执行一次，并随机错开整点。</div></div>
         </div>
       </div>
     </div>
