@@ -1,7 +1,10 @@
 import asyncio
 import json
+import sqlite3
+import subprocess
+import sys
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import httpx
@@ -334,25 +337,13 @@ def test_checkin_jitter_stays_inside_the_due_window():
     assert len(set(offsets)) > 1
 
 
-def test_keepalive_loop_defers_checkin_to_jitter_offset(isolated_db, monkeypatch):
-    moments = [
-        datetime(2026, 10, 13, 9, 0, 5),
-        datetime(2026, 10, 13, 9, 1, 5),
-        datetime(2026, 10, 13, 9, 1, 35),
-        datetime(2026, 10, 13, 9, 2, 35),
-    ]
-
+def _run_schedule(monkeypatch, moments):
     class Clock(datetime):
         current = moments[0]
 
         @classmethod
         def now(cls, tz=None):
             return cls.current
-
-    calls = []
-
-    async def fake_checkin(source):
-        calls.append((Clock.current, source))
 
     pending = moments[1:]
     stop = asyncio.Event()
@@ -365,18 +356,212 @@ def test_keepalive_loop_defers_checkin_to_jitter_offset(isolated_db, monkeypatch
         Clock.current = pending.pop(0)
         raise asyncio.TimeoutError
 
-    monkeypatch.setattr(control_plane, "datetime", Clock)
-    monkeypatch.setattr(control_plane.asyncio, "wait_for", fake_wait_for)
+    with monkeypatch.context() as clock_patch:
+        clock_patch.setattr(control_plane, "datetime", Clock)
+        clock_patch.setattr(control_plane.asyncio, "wait_for", fake_wait_for)
+        asyncio.run(control_plane.keepalive_loop(stop))
+
+
+def test_keepalive_loop_defers_checkin_to_jitter_offset(isolated_db, monkeypatch):
+    moments = [
+        datetime(2026, 10, 13, 9, 0, 5),
+        datetime(2026, 10, 13, 9, 1, 5),
+        datetime(2026, 10, 13, 9, 1, 35),
+        datetime(2026, 10, 13, 9, 2, 35),
+    ]
+    calls = []
+
+    async def fake_checkin(source, day):
+        calls.append((control_plane.datetime.now(), source, day))
+        return True
+
     monkeypatch.setattr(control_plane, "keepalive_enabled", lambda: False)
     monkeypatch.setattr(control_plane, "auto_checkin_enabled", lambda: True)
     monkeypatch.setattr(control_plane, "auto_checkin_hour", lambda: 9)
     monkeypatch.setattr(control_plane, "checkin_jitter_seconds", lambda: 120)
     monkeypatch.setattr(control_plane, "_run_checkin_safe", fake_checkin)
 
-    asyncio.run(control_plane.keepalive_loop(stop))
+    _run_schedule(monkeypatch, moments)
 
     # 9:02:35 才越过 120 秒退避，且当天只领取一次
-    assert calls == [(datetime(2026, 10, 13, 9, 2, 35), "schedule")]
+    assert calls == [(datetime(2026, 10, 13, 9, 2, 35), "schedule", date(2026, 10, 13))]
+
+
+@pytest.mark.parametrize("first_result", ["busy", "db_error"])
+def test_scheduled_checkin_retries_and_dedupes_by_day(isolated_db, monkeypatch, capsys, first_result):
+    first_day, next_day = date(2026, 10, 13), date(2026, 10, 14)
+    attempts, runs = [], []
+    claim = db.claim_auto_checkin
+    first_tick = datetime(2026, 10, 13, 9, 2, 0)
+
+    def claim_daily(day):
+        attempts.append(day)
+        if first_result == "db_error" and control_plane.datetime.now() == first_tick:
+            raise sqlite3.OperationalError("synthetic private path")
+        return claim(day)
+
+    async def fake_checkin(source):
+        runs.append((control_plane.datetime.now(), source))
+        return {"claimed": 1}
+
+    def scheduled_hour():
+        now = control_plane.datetime.now()
+        # Release the other local job on the next tick, then change the saved hour.
+        if first_result == "busy" and now != first_tick:
+            control_plane._keepalive_running = False
+        return now.hour
+
+    if first_result == "busy":
+        control_plane._keepalive_running = True
+    monkeypatch.setattr(control_plane, "keepalive_enabled", lambda: False)
+    monkeypatch.setattr(control_plane, "auto_checkin_enabled", lambda: True)
+    monkeypatch.setattr(control_plane, "auto_checkin_hour", scheduled_hour)
+    monkeypatch.setattr(control_plane, "checkin_jitter_seconds", lambda: 120)
+    monkeypatch.setattr(control_plane, "checkin_all", fake_checkin)
+    monkeypatch.setattr(db, "claim_auto_checkin", claim_daily)
+
+    retry_tick = datetime(2026, 10, 13, 9, 2, 30)
+    changed_hour = datetime(2026, 10, 13, 10, 2, 30)
+    _run_schedule(monkeypatch, [first_tick, retry_tick, changed_hour])
+    assert attempts == [first_day] * (2 if first_result == "db_error" else 1)
+    assert runs == [(retry_tick, "schedule")]
+    stderr = capsys.readouterr().err
+    assert "synthetic private path" not in stderr
+    assert stderr.count("claimed=1") == 1
+    if first_result == "db_error":
+        assert "could not persist scheduled daily claim" in stderr
+
+    # A fresh loop finds yesterday's durable claim silently, caches it, then
+    # starts normally on the next date. Rolling back the date cannot replay it.
+    tomorrow = datetime(2026, 10, 14, 10, 2, 30)
+    attempts.clear()
+    _run_schedule(monkeypatch, [changed_hour, first_tick, tomorrow, changed_hour])
+    assert attempts == [first_day, next_day, first_day]
+    assert runs == [(retry_tick, "schedule"), (tomorrow, "schedule")]
+    assert capsys.readouterr().err == "[checkin] source=schedule claimed=1 already=0 failed=0\n"
+
+
+@pytest.mark.parametrize("result", ["raises", "partial"])
+def test_scheduled_checkin_is_not_replayed_after_start(isolated_db, monkeypatch, capsys, result):
+    calls = []
+
+    async def fake_checkin(source):
+        calls.append((control_plane.datetime.now(), source))
+        if result == "raises":
+            raise RuntimeError("synthetic check-in failure")
+        return {"claimed": 1, "already_claimed": 0, "failed": 1, "results": [{"ok": False}]}
+
+    monkeypatch.setattr(control_plane, "keepalive_enabled", lambda: False)
+    monkeypatch.setattr(control_plane, "auto_checkin_enabled", lambda: True)
+    monkeypatch.setattr(control_plane, "auto_checkin_hour", lambda: 9)
+    monkeypatch.setattr(control_plane, "checkin_jitter_seconds", lambda: 120)
+    monkeypatch.setattr(control_plane, "checkin_all", fake_checkin)
+
+    first = datetime(2026, 10, 13, 9, 2, 0)
+    _run_schedule(monkeypatch, [first, datetime(2026, 10, 13, 9, 2, 30)])
+    # A restarted loop must honor the durable claim, even though upstream work
+    # raised or reported a partial failure after checkin_all had started.
+    _run_schedule(monkeypatch, [datetime(2026, 10, 13, 9, 3, 0), datetime(2026, 10, 13, 9, 3, 30)])
+
+    assert calls == [(first, "schedule")]
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM auto_checkin_claims").fetchone()[0] == 1
+    stderr = capsys.readouterr().err
+    if result == "raises":
+        assert "[checkin] schedule failed: RuntimeError" in stderr
+        assert "claimed=1" not in stderr
+    else:
+        assert "claimed=1" in stderr
+        assert "failed=1" in stderr
+        assert "failed=0" not in stderr
+
+
+def test_auto_checkin_claim_commit_busy_can_retry(isolated_db, monkeypatch):
+    # In rollback-journal mode a reader lets INSERT succeed but blocks COMMIT.
+    get_conn = db.get_conn
+
+    def no_wait_connection():
+        conn = get_conn()
+        conn.execute("PRAGMA busy_timeout=0")
+        return conn
+
+    day = date(2026, 10, 13)
+    with db.connection() as reader:
+        assert reader.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+        reader.execute("BEGIN")
+        reader.execute("SELECT date FROM auto_checkin_claims").fetchall()
+        monkeypatch.setattr(db, "get_conn", no_wait_connection)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            db.claim_auto_checkin(day)
+
+    assert db.claim_auto_checkin(day)
+    assert not db.claim_auto_checkin(day)
+
+
+def test_auto_checkin_claim_migrates_old_db_and_has_one_process_winner(tmp_path, monkeypatch):
+    db_path = tmp_path / "old.db"
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    with db.connection() as conn:
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO settings VALUES ('auto_checkin_hour', '9')")
+        conn.commit()
+    db.init_db()
+    assert db.get_setting("auto_checkin_hour") == 9
+
+    worker = """
+from datetime import date
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+import database as db
+
+db.DB_PATH = Path(sys.argv[2])
+Path(sys.argv[3]).touch()
+go = Path(sys.argv[4])
+deadline = time.monotonic() + 15
+while not go.exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError('claim race did not start')
+    time.sleep(0.01)
+print(int(db.claim_auto_checkin(date(2026, 10, 13))))
+"""
+    root = Path(__file__).resolve().parents[1]
+    ready = [tmp_path / f"ready-{i}" for i in range(4)]
+    go = tmp_path / "go"
+    processes = []
+    try:
+        for marker in ready:
+            processes.append(subprocess.Popen(
+                [sys.executable, "-B", "-c", worker, str(root), str(db_path), str(marker), str(go)],
+                cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        deadline = time.monotonic() + 15
+        while not all(marker.exists() for marker in ready):
+            assert all(proc.poll() is None for proc in processes), "claim worker exited before race"
+            assert time.monotonic() < deadline, "claim workers did not become ready"
+            time.sleep(0.01)
+        go.touch()
+        outcomes = []
+        for proc in processes:
+            stdout, stderr = proc.communicate(timeout=15)
+            assert proc.returncode == 0, stderr
+            outcomes.append(int(stdout.strip()))
+        assert sorted(outcomes) == [0, 0, 0, 1]
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+
+    db.set_setting("auto_checkin_hour", 10)
+    assert not db.claim_auto_checkin(date(2026, 10, 13))
+    assert db.claim_auto_checkin(date(2026, 10, 14))
+    with db.connection() as conn:
+        assert [row[0] for row in conn.execute("SELECT date FROM auto_checkin_claims ORDER BY date")] == [
+            "2026-10-13", "2026-10-14",
+        ]
 
 
 def test_one_click_keepalive_also_claims(isolated_db, monkeypatch):
@@ -404,6 +589,8 @@ def test_one_click_keepalive_also_claims(isolated_db, monkeypatch):
     assert summary["refreshed"] == 1
     assert summary["claimed"] == 1
     assert summary["claim"]["claimed"] == 1
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM auto_checkin_claims").fetchone()[0] == 0
 
 
 def test_settings_save_keepalive(isolated_db, monkeypatch):
@@ -574,7 +761,9 @@ def test_automation_text_redacts_non_bearer_credentials():
 def test_scheduled_checkin_busy_does_not_release_other_job(isolated_db, monkeypatch):
     monkeypatch.setattr(control_plane, "auto_checkin_enabled", lambda: True)
     control_plane._keepalive_running = True
-    asyncio.run(control_plane._run_checkin_safe("schedule"))
+    day = date(2026, 10, 13)
+    assert not asyncio.run(control_plane._run_checkin_safe("schedule", day))
+    assert db.claim_auto_checkin(day)
     assert control_plane._keepalive_running is True
     rows = db.list_automation_events(failures_only=True)
     assert rows[0]["message"] == "已有保活或领取任务在进行，本次未执行"

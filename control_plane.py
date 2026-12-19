@@ -10,7 +10,7 @@ import random
 import secrets
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import database as db
@@ -1086,9 +1086,10 @@ async def _run_keepalive_safe(source: str) -> None:
         record_automation_error("keepalive", source, exc)
 
 
-async def _run_checkin_safe(source: str) -> None:
+async def _run_checkin_safe(source: str, day: date) -> bool:
+    """Return whether the daily claim is durable, not whether check-in succeeded."""
     if not auto_checkin_enabled():
-        return
+        return False
     busy = await _begin_job(source)
     if busy:
         _record_automation(
@@ -1097,8 +1098,19 @@ async def _run_checkin_safe(source: str) -> None:
             [{"ok": False, "message": "已有保活或领取任务在进行，本次未执行"}],
             _checkin_outcome,
         )
-        return
+        return False
     try:
+        try:
+            claimed = db.claim_auto_checkin(day)
+        except Exception:
+            # SQLite/IO error text may contain sensitive paths or settings.
+            sys.stderr.write("[checkin] could not persist scheduled daily claim; will retry in window\n")
+            return False
+        if not claimed:
+            return True
+
+        # Commit before any upstream work. A crash after claiming (even before
+        # checkin_all starts) can cost this day's run; never replay a partial run.
         summary = await checkin_all(source=source)
         sys.stderr.write(
             "[checkin] source={source} claimed={claimed} already={already} failed={failed}\n".format(
@@ -1112,6 +1124,7 @@ async def _run_checkin_safe(source: str) -> None:
         record_automation_error("checkin", source, exc)
     finally:
         await _end_job()
+    return True
 
 
 async def keepalive_loop(stop: asyncio.Event) -> None:
@@ -1120,9 +1133,12 @@ async def keepalive_loop(stop: asyncio.Event) -> None:
     fired: set[str] = set()
     # 每个签到时段的随机退避秒数；同一时段只摇一次，避免每轮轮询都重摇
     checkin_offsets: dict[str, float] = {}
+    # This records only a durable daily claim; it is not a check-in success flag.
+    claimed_checkin_day: date | None = None
     while not stop.is_set():
         now = datetime.now()
-        today = now.date().isoformat()
+        day = now.date()
+        today = day.isoformat()
         fired = {item for item in fired if item.startswith(today)}
         checkin_offsets = {key: value for key, value in checkin_offsets.items() if key.startswith(today)}
         if keepalive_enabled() and automation_due(now, keepalive_hour()):
@@ -1130,13 +1146,17 @@ async def keepalive_loop(stop: asyncio.Event) -> None:
             if slot not in fired:
                 fired.add(slot)
                 await _run_keepalive_safe("schedule")
-        if auto_checkin_enabled() and automation_due(now, auto_checkin_hour()):
-            slot = f"{today}:checkin:{auto_checkin_hour()}"
-            if slot not in checkin_offsets:
-                checkin_offsets[slot] = checkin_jitter_seconds()
-            if slot not in fired and automation_due(now, auto_checkin_hour(), checkin_offsets[slot]):
-                fired.add(slot)
-                await _run_checkin_safe("schedule")
+        if claimed_checkin_day != day and auto_checkin_enabled():
+            hour = auto_checkin_hour()
+            if automation_due(now, hour):
+                slot = f"{today}:checkin:{hour}"
+                if slot not in checkin_offsets:
+                    checkin_offsets[slot] = checkin_jitter_seconds()
+                if automation_due(now, hour, checkin_offsets[slot]):
+                    # Once the DB claim is durable, never replay this day, even if
+                    # checkin_all failed or only partially succeeded.
+                    if await _run_checkin_safe("schedule", day):
+                        claimed_checkin_day = day
         try:
             await asyncio.wait_for(stop.wait(), timeout=30)
             return

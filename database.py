@@ -420,6 +420,10 @@ def init_db():
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS auto_checkin_claims (
+            date TEXT NOT NULL PRIMARY KEY
+        );
+
         CREATE INDEX IF NOT EXISTS idx_logs_created ON logs(created_at);
         CREATE INDEX IF NOT EXISTS idx_logs_api_key ON logs(api_key_id);
         CREATE INDEX IF NOT EXISTS idx_logs_account ON logs(account_id);
@@ -1019,6 +1023,18 @@ def get_account_resource_cache(account_id: int) -> Optional[dict]:
     payload["cache_updated_at"] = int(row["updated_at"] or payload.get("updated_at") or 0)
     payload["age_seconds"] = max(0, int(time.time()) - int(payload["cache_updated_at"] or 0))
     return payload
+
+
+def claim_auto_checkin(day: date) -> bool:
+    """Claim a scheduler-local day across all processes sharing this DB."""
+    # Keep the small ledger indefinitely so clock rollback cannot replay a day.
+    with connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO auto_checkin_claims (date) VALUES (?) ON CONFLICT(date) DO NOTHING",
+            (day.isoformat(),),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
 
 
 def upsert_account_checkin_cache(account_id: int, payload: dict):
