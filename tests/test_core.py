@@ -904,11 +904,13 @@ def test_http_endpoints_reject_invalid_reasoning_controls(
     assert error.value.detail["error"]["code"] == "invalid_reasoning_control"
 
 
-def test_responses_input_image_string_is_preserved():
-    flattened = responses._flatten_content(
-        [{"type": "input_image", "image_url": "data:image/png;base64,abc"}]
-    )
-    assert "data:image/png;base64,abc" in flattened
+def test_responses_input_image_string_follows_vision_capability():
+    url = "data:image/png;base64,abc"
+    content = [{"type": "input_image", "image_url": url}]
+    assert responses._flatten_content(content) == "[image omitted]"
+    assert responses._flatten_content(content, supports_images=True) == [
+        {"type": "image_url", "image_url": {"url": url}},
+    ]
 
 
 @pytest.mark.parametrize(
