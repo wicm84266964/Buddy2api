@@ -549,6 +549,107 @@ def test_usage_is_read_from_stream_payload():
     assert usage_from_payload("not-json") == ({}, "")
 
 
+def _qwenwork_envelope(body: str, *, status: int = 200) -> str:
+    return json.dumps({"headers": {}, "body": body, "statusCodeValue": status, "statusCode": "OK"})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_qwenwork_accepts_usage_only_trailer_and_finish_metrics(monkeypatch, stream):
+    """Live QwenWork streams append a choices=[] usage chunk and a metrics frame."""
+    import httpx
+    from contextlib import asynccontextmanager
+    from providers.qwenwork import chat
+
+    account = {"id": 1, "name": "qw", "access_token": "test"}
+    lines = [
+        "data:" + _qwenwork_envelope(json.dumps({
+            "id": "1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "Hi!"}, "finish_reason": None}],
+        })),
+        "data:" + _qwenwork_envelope(json.dumps({
+            "id": "1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
+        })),
+        "data:" + _qwenwork_envelope(json.dumps({
+            "id": "1", "object": "chat.completion.chunk", "choices": [],
+            "usage": {"prompt_tokens": 32, "completion_tokens": 17, "total_tokens": 49},
+        })),
+        "data:" + _qwenwork_envelope("[DONE]"),
+        "event:finish",
+        'data:{"firstTokenDuration":669,"serverDuration":17,"totalDuration":909}',
+    ]
+    logs = []
+
+    @asynccontextmanager
+    async def slot(_account):
+        yield
+
+    class Response:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            for line in lines:
+                yield line
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return Response()
+
+    async def pick(tried):
+        return None if tried else account
+
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_packed_request", lambda *args: ("https://upstream.test/chat", {}, "{}"))
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: Client())
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 1)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: None)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", lambda *args: None)
+    monkeypatch.setattr(chat.db, "record_request", logs.append)
+
+    async def run():
+        kind, result = await chat.chat_completions(
+            {"model": "deepseek-flash", "stream": stream,
+             "messages": [{"role": "user", "content": "hi"}]},
+            None,
+        )
+        if stream:
+            assert kind == "stream"
+            return b"".join([chunk async for chunk in result])
+        assert kind == "json", result
+        return result
+
+    output = asyncio.run(run())
+    if stream:
+        assert b"Hi!" in output
+        assert b"Malformed" not in output
+        assert output.count(b"data: ") == 4  # 2 deltas + finish + usage trailer
+        assert output.endswith(b"data: [DONE]\n\n")
+    else:
+        assert output["choices"][0]["message"]["content"] == "Hi!"
+        assert output["usage"]["prompt_tokens"] == 32
+        assert output["usage"]["completion_tokens"] == 17
+    assert logs[0]["status_code"] == 200
+    assert logs[0]["prompt_tokens"] == 32
+    assert logs[0]["completion_tokens"] == 17
+    assert logs[0]["finish_reason"] == "stop"
+
+
 def test_static_models_include_live_and_legacy_ids():
     assert "pro" in STATIC_MODELS
     assert "flash" in STATIC_MODELS
