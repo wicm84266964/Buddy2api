@@ -476,6 +476,24 @@ def usage_from_payload(raw: str) -> tuple[dict, str]:
     return usage, finish
 
 
+_STREAM_METADATA_KEYS = frozenset({"firstTokenDuration", "serverDuration", "totalDuration"})
+
+
+def _is_stream_metadata(payload) -> bool:
+    """QwenWork emits a trailing ``event:finish`` metrics frame after [DONE].
+
+    The frame has no body/choices, so it is neither an error nor a completion
+    chunk; it is safe to ignore.
+    """
+    return (
+        isinstance(payload, dict)
+        and bool(payload)
+        and set(payload) <= _STREAM_METADATA_KEYS
+        and all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                for value in payload.values())
+    )
+
+
 def unwrap_sse_payload(raw: str, *, check_error: bool = True) -> list[str]:
     """Peel the QwenWork outer envelope; return inner OpenAI SSE data payloads."""
     text = raw.strip()
@@ -660,7 +678,9 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
                             outer_usage, outer_finish = usage_from_payload(data)
                             saw_terminal = saw_terminal or bool(outer_finish)
                             inners = unwrap_sse_payload(data, check_error=False)
-                            if not inners and data not in {"{}", "null"} and not saw_terminal:
+                            if not inners:
+                                if data in {"{}", "null"} or _is_stream_metadata(outer) or saw_terminal:
+                                    continue
                                 failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
                                 break
                             for inner in inners:
@@ -675,9 +695,21 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
                                 _usage, finish = usage_from_payload(inner)
                                 saw_terminal = saw_terminal or bool(finish)
                                 choices = item.get("choices")
-                                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                                if choices is None:
+                                    if isinstance(item.get("usage"), dict):
+                                        chunks.append(item)
+                                        continue
                                     failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
                                     break
+                                if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
+                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
+                                    break
+                                if not choices:
+                                    # QwenWork sends a usage-only chunk with choices=[]
+                                    # after the finish chunk. Keep the usage, skip the delta.
+                                    if isinstance(item.get("usage"), dict):
+                                        chunks.append(item)
+                                    continue
                                 choice = choices[0]
                                 delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
                                 message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
@@ -797,7 +829,9 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                                 finish = outer_finish
                                 saw_terminal = True
                             inners = unwrap_sse_payload(data, check_error=False)
-                            if not inners and data not in {"{}", "null"}:
+                            if not inners:
+                                if data in {"{}", "null"} or _is_stream_metadata(outer) or saw_terminal:
+                                    continue
                                 failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
                                 break
                             for inner in inners:
@@ -816,7 +850,13 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                                     finish = inner_finish
                                     saw_terminal = True
                                 choices = item.get("choices") if isinstance(item.get("choices"), list) else []
-                                choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                                if not choices:
+                                    # Forward the usage-only trailer (choices=[]); it
+                                    # is not output and must not reset finish state.
+                                    if isinstance(item.get("usage"), dict):
+                                        yield f"data: {inner}\n\n".encode("utf-8")
+                                    continue
+                                choice = choices[0] if isinstance(choices[0], dict) else {}
                                 delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
                                 message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
                                 calls = delta.get("tool_calls") or message.get("tool_calls") or []
