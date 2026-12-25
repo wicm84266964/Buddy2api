@@ -756,6 +756,26 @@ def test_qwenwork_build_body_preserves_supported_user_and_tool_images():
     assert "secret.example" not in raw
 
 
+def test_qwenwork_supplier_models_keep_structured_images():
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,c3ludGhldGlj"}}
+    payload = {"model": "deepseek-flash", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "inspect"}, image,
+    ]}]}
+
+    body, raw, resolved = build_body(payload)
+
+    assert resolved == "deepseek-flash"
+    assert body["model_config"]["is_vl"] is True
+    assert body["messages"][0]["content"] == payload["messages"][0]["content"]
+    assert body["chat_context"]["imageUrls"] == [image["image_url"]["url"]]
+    assert image["image_url"]["url"] in raw
+
+    body, raw, _ = build_body({**payload, "model": "qwork-lite"})
+    assert body["model_config"]["is_vl"] is False
+    assert body["messages"][0]["content"] == "inspect\n[image omitted]"
+    assert body["chat_context"]["imageUrls"] is None
+
+
 @pytest.mark.parametrize("model", ["pro", "flash"])
 def test_qwenwork_legacy_pro_flash_keep_structured_images(model):
     payload = {

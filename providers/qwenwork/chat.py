@@ -266,10 +266,7 @@ def build_body(payload: dict) -> tuple[dict, str, str]:
             "display_name": model,
             "model": "",
             "format": "openai",
-            "is_vl": model in {
-                "qwork-auto", "qwork-advanced", "qwork-ultimate",
-                "pro", "flash", "qwen3.8-max-preview",
-            },
+            "is_vl": supports_images,
             "is_reasoning": is_reasoning,
             "api_key": "",
             "url": "",
