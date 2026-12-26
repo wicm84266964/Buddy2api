@@ -267,24 +267,6 @@ def _is_under(path: Path, roots: list[Path]) -> bool:
     return False
 
 
-def _upsert_workbuddy(parsed: dict, auth_path: str) -> str:
-    parsed = dict(parsed)
-    parsed["provider"] = auth_manager.workbuddy_channel_for_domain(str(parsed.get("domain") or ""))
-    extra = parsed.get("extra") if isinstance(parsed.get("extra"), dict) else {}
-    extra["auth_path"] = auth_path
-    parsed["extra"] = extra
-    uid = str(parsed.get("uid") or "")
-    if uid:
-        rows = db.list_accounts(provider="workbuddy") + db.list_accounts(provider="workbuddy-i")
-        for row in rows:
-            if str(row.get("uid") or "") == uid:
-                patch = {key: parsed[key] for key in _TOKEN_FIELDS if key in parsed}
-                db.update_account(row["id"], patch)
-                return "updated"
-    db.add_account(parsed)
-    return "imported"
-
-
 def import_workbuddy(paths: list[str], preview: dict, auth_dir: str | None) -> dict:
     roots = _allowed_roots_workbuddy(auth_dir)
     result = {"imported": 0, "updated": 0, "skipped": 0, "errors": []}
@@ -300,12 +282,8 @@ def import_workbuddy(paths: list[str], preview: dict, auth_dir: str | None) -> d
             result["errors"].append({"path": raw, "error": "path is outside WorkBuddy auth dirs"})
             result["skipped"] += 1
             continue
-        parsed = auth_manager.parse_auth_file(path)
-        if not parsed:
-            result["skipped"] += 1
-            continue
-        action = _upsert_workbuddy(parsed, str(path.resolve()))
-        result[action] += 1
+        action, _ = auth_manager.import_workbuddy_file(path, channel=preview.get("channel"))
+        auth_manager.count_workbuddy_import(result, action)
     return result
 
 
@@ -944,6 +922,8 @@ async def refresh_one(account: dict, *, allow_inactive: bool = True) -> dict:
         await refresh(account)
     except Exception as exc:
         text = " ".join(str(exc).split())[:180] or "刷新失败"
+        if channel == "traework" and getattr(exc, "category", "") == "refresh_token_client_mismatch":
+            text += "，续期令牌与客户端不匹配，请检查导入的是 Trae CN 还是 TRAE SOLO CN"
         return {**base, "ok": False, "reason": "rejected", "message": text, "status": account.get("status") or ""}
     fresh = db.get_account(account["id"]) or account
     return {**base, "ok": True, "reason": "refreshed", "message": "已续期", "status": fresh.get("status") or "active"}

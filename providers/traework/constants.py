@@ -13,6 +13,11 @@ IDE_VERSION = "0.1.56"
 IDE_VERSION_CODE = "20260820"
 CLIENT_ID = "en1oxy7wnw8j9n"
 PLATFORM_CODE = "SOLO_PC"
+# Public stable desktop identifiers. Trae CN and SOLO share an auth endpoint
+# but refresh tokens are bound to the issuing client.
+TRAE_CLIENT_ID = "ono9krqynydwx5"
+TRAE_PLATFORM_CODE = "IDE_PC"
+TRAE_APP_VERSION = "3.4.38"  # fallback for old imports with only the SOLO version
 PRODUCT_CODE = "SOLO_Lite"
 REQ_SOURCE = 2
 APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"

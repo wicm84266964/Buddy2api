@@ -14,10 +14,9 @@ from providers.traework.constants import (
     CLIENT_ID,
     EXCHANGE_PATH,
     IDE_VERSION,
-    PLATFORM_CODE,
     UG_API,
 )
-from providers.traework.store import iso_to_ms, write_refreshed_session
+from providers.traework.store import RenewalClient, iso_to_ms, renewal_client, write_refreshed_session
 
 
 class TraeWorkAuthError(RuntimeError):
@@ -43,9 +42,11 @@ _REAUTH_CODES = frozenset({
 
 _SAFE_CODES = {code: code for code in _REAUTH_CODES}
 _SAFE_CODES["invalidparameter"] = "InvalidParameter"
+_SAFE_CODES["10101"] = "10101"
 _MISMATCH_MESSAGES = frozenset({
     "refresh_token_client_mismatch",
     "refresh token does not match client",
+    "refresh token is not matched to the client",
     "refresh token does not match the client",
     "refresh token does not match client id",
     "refresh token and client id do not match",
@@ -67,9 +68,10 @@ def _client_mismatch(err: dict) -> bool:
     data = err.get("Data")
     detail = data.get("__Message") if isinstance(data, dict) else None
     nested = detail.get("error") if isinstance(detail, dict) else None
+    flat = data.get("__Message.error") if isinstance(data, dict) else None
     return any(
         isinstance(value, str) and value.strip().lower().rstrip(".") in _MISMATCH_MESSAGES
-        for value in (nested, err.get("Message"))
+        for value in (flat, nested, err.get("Message"))
     )
 
 
@@ -109,15 +111,15 @@ def _host(account: dict) -> str:
     return host or UG_API
 
 
-def _device_info(account: dict) -> dict:
+def _device_info(account: dict, client: RenewalClient) -> dict:
     extra = extra_of(account)
     return {
         "DeviceID": str(extra.get("device_id") or ""),
         "MachineID": str(extra.get("machine_id") or ""),
-        "PlatformCode": PLATFORM_CODE,
+        "PlatformCode": client.platform,
         "DeviceType": "PC",
         "DeviceName": os.environ.get("COMPUTERNAME") or os.environ.get("USERNAME") or "PC",
-        "ClientVersion": IDE_VERSION,
+        "ClientVersion": client.version,
         "DevicePublicKey": str(extra.get("public_key_pem") or ""),
         "OSInfo": "windows",
     }
@@ -140,11 +142,11 @@ def _device_public_key_pem(key: ec.EllipticCurvePrivateKey) -> str:
     ).decode("ascii")
 
 
-def _device_proof(refresh_token: str, key: ec.EllipticCurvePrivateKey) -> dict:
+def _device_proof(refresh_token: str, key: ec.EllipticCurvePrivateKey, client_id: str = CLIENT_ID) -> dict:
     timestamp = int(time.time())
     nonce = os.urandom(16).hex()
     material = "\n".join(
-        ["POST", EXCHANGE_PATH, CLIENT_ID, refresh_token, str(timestamp), nonce]
+        ["POST", EXCHANGE_PATH, client_id, refresh_token, str(timestamp), nonce]
     )
     der = key.sign(material.encode("utf-8"), ec.ECDSA(hashes.SHA256()))
     import base64
@@ -218,14 +220,15 @@ async def refresh_account(account: dict) -> dict:
     device_key = _load_device_key(private_pem)
     if not device_public_key:
         device_public_key = _device_public_key_pem(device_key)
-    proof = _device_proof(refresh, device_key)
+    profile = renewal_client(extra)
+    proof = _device_proof(refresh, device_key, profile.client_id)
     body = {
-        "ClientID": CLIENT_ID,
+        "ClientID": profile.client_id,
         "ClientSecret": "",
         "RefreshToken": refresh,
-        "DeviceInfo": {**_device_info(account), "DevicePublicKey": device_public_key},
+        "DeviceInfo": {**_device_info(account, profile), "DevicePublicKey": device_public_key},
         "DeviceProof": proof,
-        "IDEVersion": IDE_VERSION,
+        "IDEVersion": profile.version,
     }
     url = f"{_host(account)}{EXCHANGE_PATH}"
     try:

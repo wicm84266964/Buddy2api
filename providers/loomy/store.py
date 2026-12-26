@@ -1,9 +1,11 @@
-"""Read the official Loomy auth-session.json. Password stays encrypted in extra."""
+"""Read Loomy desktop sessions from JSON or current local storage."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -24,6 +26,8 @@ def loomy_roots() -> list[Path]:
     else:
         roots.append(Path(r"C:\Users\Public\Loomy"))
     roots.append(Path.home() / "Loomy")
+    if os.environ.get("APPDATA"):
+        roots.append(Path(os.environ["APPDATA"]) / "Loomy")
     seen: set[str] = set()
     out: list[Path] = []
     for item in roots:
@@ -44,7 +48,10 @@ def _session_files(root: Path) -> list[Path]:
     try:
         found.extend(sorted(root.glob(f"*/userData/{SESSION_FILENAME}")))
     except OSError:
-        return found
+        pass
+    local = root if root.name == "leveldb" else root / "Local Storage" / "leveldb"
+    if (local / "CURRENT").is_file():
+        found.append(local)
     seen: set[str] = set()
     out: list[Path] = []
     for item in found:
@@ -53,6 +60,48 @@ def _session_files(root: Path) -> list[Path]:
             seen.add(key)
             out.append(item)
     return out
+
+
+def _desktop_session(path: Path) -> dict:
+    if path.name != "leveldb" or not path.is_dir():
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        import plyvel_next as leveldb
+    except ImportError:
+        try:
+            import plyvel as leveldb
+        except ImportError:
+            raise ValueError("读取新版 Loomy 需要安装 requirements.txt 中的 LevelDB 依赖") from None
+
+    # Never let LevelDB lock, compact or recover the live desktop database.
+    # Use the current logical value so a deleted login cannot be reimported.
+    try:
+        with tempfile.TemporaryDirectory(prefix="buddy2api-loomy-") as temp:
+            updated = 0
+            for item in path.iterdir():
+                if item.name == "CURRENT" or item.name.startswith("MANIFEST-") or item.suffix in {".log", ".ldb", ".sst"}:
+                    shutil.copyfile(item, Path(temp) / item.name)
+                    if item.suffix in {".log", ".ldb", ".sst"}:
+                        updated = max(updated, item.stat().st_mtime_ns // 1_000_000)
+            with leveldb.DB(temp, create_if_missing=False, paranoid_checks=True) as snapshot:
+                value = snapshot.get(b"_file://\x00\x01loomy-auth-session")
+    except PermissionError:
+        raise ValueError("本地存储被占用，请关闭 Loomy 后重新检测") from None
+    except Exception:
+        raise ValueError("读取 Loomy 本地存储失败，请稍后重新检测") from None
+    if not value:
+        raise ValueError("Loomy 未登录")
+    if value[0] not in (0, 1):
+        raise ValueError("Loomy 登录格式无法识别")
+    try:
+        document = json.loads(value[1:].decode("latin-1" if value[0] else "utf-16-le"))
+    except ValueError:
+        raise ValueError("Loomy 登录格式无法识别") from None
+    if not isinstance(document, dict) or not isinstance(document.get("session"), str):
+        raise ValueError("Loomy 登录信息不完整")
+    if not document.get("updatedAt") and not document.get("obtainedAt"):
+        document["updatedAt"] = updated
+    return document
 
 
 def _expires_ms(document: dict) -> int:
@@ -172,8 +221,7 @@ def _file_meta(path: Path, existing: set[str]) -> dict:
     uid = ""
     name = path.name
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        parsed = session_to_account(payload, source=str(path))
+        parsed = session_to_account(_desktop_session(path), source=str(path))
         valid = bool(parsed.get("access_token"))
         uid = str(parsed.get("uid") or "")
         name = parsed.get("nickname") or name
@@ -203,9 +251,9 @@ def import_discovered(path: str) -> dict:
     target = Path(path)
     allowed = [item.resolve() for item in loomy_roots() if item.exists()]
     resolved = target.resolve()
-    if allowed and not any(_is_relative_to(resolved, root) for root in allowed):
+    if not any(_is_relative_to(resolved, root) for root in allowed):
         raise ValueError("path is outside CB_LOOMY_AUTH_DIR / official Loomy data dir")
-    payload = json.loads(target.read_text(encoding="utf-8"))
+    payload = _desktop_session(target)
     if not isinstance(payload, dict):
         raise ValueError("Loomy session file is not an object")
     parsed = session_to_account(payload, source=str(resolved))
@@ -222,8 +270,7 @@ def newest_local_session(uid: str) -> dict | None:
     for root in loomy_roots():
         for path in _session_files(root):
             try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-                parsed = session_to_account(payload, source=str(path))
+                parsed = session_to_account(_desktop_session(path), source=str(path))
             except Exception:
                 continue
             if wanted and str(parsed.get("uid") or "") != wanted:

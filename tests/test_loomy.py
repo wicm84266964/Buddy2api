@@ -104,6 +104,56 @@ def test_session_import_and_model_headers():
     assert "devid" not in headers
 
 
+@pytest.mark.parametrize("encoding,tag", [("latin-1", b"\x01"), ("utf-16-le", b"\x00")])
+def test_loomy_local_storage_is_read_only_and_honors_logout(isolated_db, tmp_path, monkeypatch, encoding, tag):
+    import control_plane
+    from providers.loomy import store
+    try:
+        import plyvel_next as leveldb
+    except ImportError:
+        import plyvel as leveldb
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("PUBLIC", str(tmp_path / "public"))
+    monkeypatch.setattr(store.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("CB_LOOMY_AUTH_DIR", raising=False)
+    root = tmp_path / "Loomy" / "Local Storage" / "leveldb"
+    root.mkdir(parents=True)
+    key = b"_file://\x00\x01loomy-auth-session"
+    doc = {"session": "synthetic-current", "userid": "user-1", "phone": "test",
+           "nickname": "中文" if tag == b"\0" else "demo"}
+    with leveldb.DB(str(root), create_if_missing=True) as live:
+        live.put(key, tag + json.dumps(doc, ensure_ascii=False).encode(encoding))
+        live.put(b"_file://\x00\x01other", b"unrelated")
+    # The standalone Windows binding exclusively locks its writable WAL.
+    # Chromium permits reading the data files while holding the LOCK file.
+    before = {p.name: p.read_bytes() for p in root.iterdir()}
+    with (root / "LOCK").open("rb"):
+        preview = control_plane.discover("loomy")
+        assert preview["valid_count"] == 1
+        assert "synthetic-current" not in json.dumps(preview)
+        result = control_plane.import_channel("loomy", preview["preview_token"], None)
+        assert result["imported"] == 1
+        assert db.list_accounts(provider="loomy")[0]["access_token"] == "synthetic-current"
+        assert store.newest_local_session("user-1")["access_token"] == "synthetic-current"
+    assert before == {p.name: p.read_bytes() for p in root.iterdir()}
+    with leveldb.DB(str(root), create_if_missing=False) as live:
+        live.delete(key)
+    assert store.discover()["valid_count"] == 0
+    assert store.newest_local_session("user-1") is None
+    with pytest.raises(ValueError, match="未登录"):
+        store.import_discovered(str(root))
+
+    def locked(*args):
+        raise PermissionError("private-path")
+
+    monkeypatch.setattr(store.shutil, "copyfile", locked)
+    preview = store.discover()
+    assert preview["valid_count"] == 0
+    assert "关闭 Loomy" in preview["files"][0]["reason"]
+    assert "private-path" not in json.dumps(preview)
+
+
 def test_models_and_daily_balance_parse():
     models = parse_supplier_models(
         {"data": [{"id": "provider/spark-x", "name": "Spark", "context_length": 1024}]}

@@ -581,6 +581,18 @@ def _with_usage(item: dict, text: str, usage: dict) -> tuple[dict, str]:
     return item, json.dumps(item, ensure_ascii=False, separators=(",", ":"))
 
 
+def _normalize_usage_trailer(item: dict) -> dict:
+    # Supplier trailers can name the counts raw_usage. Keep validating the
+    # exact same fields and count types as a normal usage-only chunk.
+    if "raw_usage" not in item or item.get("choices", []) != []:
+        return item
+    if not _has_valid_usage(item["raw_usage"]) or ("usage" in item and not _has_valid_usage(item["usage"])):
+        return item
+    result = dict(item)
+    result["usage"] = {**result.pop("raw_usage"), **item.get("usage", {})}
+    return result
+
+
 def _is_usage_only(item: dict) -> bool:
     """Accept a bare usage trailer, not an arbitrary object containing usage."""
     return (item.keys() <= _CHUNK_KEYS and item.get("choices", []) == []
@@ -619,7 +631,7 @@ def unwrap_sse_payload(raw: str, *, check_error: bool = True) -> list[str]:
     if not isinstance(outer, dict):
         return [text]
     if ("choices" in outer or outer.get("object") in ("chat.completion.chunk", "chat.completion")
-            or _is_usage_only(outer)):
+            or _is_usage_only(_normalize_usage_trailer(outer))):
         return [text]
     inner = outer.get("body")
     if inner is None:
@@ -682,6 +694,10 @@ async def _read_sse(response: httpx.Response, secrets: tuple[str, ...], *,
             item = _error_json(inner)
             if not isinstance(item, dict):
                 raise malformed()
+            normalized = _normalize_usage_trailer(item)
+            if normalized is not item:
+                item = normalized
+                inner = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
             if _is_usage_only(item):
                 item, inner = _with_usage(item, inner, _clean_usage(item["usage"]))
                 yield _SSEChunk(item, inner, None)

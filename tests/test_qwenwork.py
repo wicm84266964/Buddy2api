@@ -680,6 +680,7 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("case", [
     "wrapped-empty-choices", "wrapped-missing-choices", "bare-before-done", "bare-after-done",
+    "wrapped-raw-usage", "bare-raw-usage", "invalid-raw-usage",
     "empty-envelopes", "metrics-at-eof", "usage-before-content", "unknown-after-done",
     "unknown-after-literal-done", "unknown-after-finish",
     "wrapped-unknown", "usage-with-unknown-key", "usage-with-null-choices", "usage-not-object",
@@ -827,6 +828,10 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         has_prior_usage = False
         attempts = [[head[0], bad]]
         expected_error = 429 if case.endswith("-429") else 502
+    elif case == "wrapped-raw-usage":
+        attempts = [head + [_qwenwork_envelope({"choices": [], "raw_usage": usage}), done, metrics]]
+    elif case == "bare-raw-usage":
+        attempts = [head + [json.dumps({"raw_usage": usage}), done, metrics]]
     elif case == "wrapped-empty-choices":
         attempts = [head + [_qwenwork_envelope(json.dumps(empty_choices)), done, metrics]]
     elif case == "wrapped-missing-choices":
@@ -860,6 +865,7 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     elif case != "bare-before-done":
         unknown = '{"unexpected":true}'
         bad = {
+            "invalid-raw-usage": json.dumps({"choices": [], "raw_usage": {"total_tokens": True}}),
             "unknown-after-done": unknown,
             "unknown-after-literal-done": unknown,
             "unknown-after-finish": unknown,
@@ -961,7 +967,8 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
                 else:
                     assert len(frames) == 3
                     assert frames[2]["usage"] == usage
-                    if case == "wrapped-empty-choices":
+                    assert "raw_usage" not in frames[2]
+                    if case in {"wrapped-empty-choices", "wrapped-raw-usage"}:
                         assert frames[2]["choices"] == []
                     else:
                         assert "choices" not in frames[2]

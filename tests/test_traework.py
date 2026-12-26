@@ -509,6 +509,11 @@ def _exchange_payload(code, message=_SECRET_MESSAGE, nested=None):
 
 
 @pytest.mark.parametrize("status,body,category,code,reauth", [
+    pytest.param(400, {"ResponseMetadata": {"Error": {
+        "Code": "10101", "StandardCode": "040004", "Message": "无效参数：{__Message.field}.",
+        "Data": {"__Message.error": "refresh token is not matched to the client"},
+    }}}, "refresh_token_client_mismatch", "10101", False, id="issue-158-flat-key"),
+    pytest.param(400, _exchange_payload(10101), "request_error", "10101", False, id="generic-10101"),
     pytest.param(400, _exchange_payload(_SECRET_CODE), "request_error", None, False, id="unknown-code"),
     pytest.param(400, _SECRET_MESSAGE, "request_error", None, False, id="non-json"),
     pytest.param(400, _exchange_payload("InvalidParameter", "{__Message.field}."),
@@ -731,6 +736,84 @@ def _storage_file(folder: Path, document: dict) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+@pytest.mark.parametrize("folder,edition", [("Trae CN", "TRAE"), ("TRAE SOLO CN", "SOLO")])
+def test_renewal_uses_source_product_for_request_and_proof(folder, edition, tmp_path, monkeypatch, mock_trae_http):
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from providers.traework import token
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    product = tmp_path / "Programs" / folder / "resources" / "app" / "product.json"
+    product.parent.mkdir(parents=True)
+    product.write_text(json.dumps({"appVersion": "3.4.38", "iCubeApp": {"authConfig": {
+        "TRAE": {"stable": "example-TRAE"}, "SOLO": {"stable": "example-SOLO"},
+    }}}), encoding="utf-8")
+    key = ec.generate_private_key(ec.SECP256R1())
+    account = {"id": 1, "refresh_token": "synthetic", "extra": {
+        "host": "https://mock.invalid",
+        "auth_path": str(tmp_path / folder / "User" / "globalStorage" / "storage.json"),
+        "client_version": "0.1.56",
+        "private_key_pem": key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+        ).decode(),
+    }}
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append(body["ClientID"])
+        assert body["ClientID"] == "example-" + edition
+        assert body["DeviceInfo"]["PlatformCode"] == ("IDE_PC" if edition == "TRAE" else "SOLO_PC")
+        assert body["IDEVersion"] == body["DeviceInfo"]["ClientVersion"] == "3.4.38"
+        proof = body["DeviceProof"]
+        material = "\n".join(["POST", token.EXCHANGE_PATH, body["ClientID"], body["RefreshToken"],
+                             str(proof["Timestamp"]), proof["Nonce"]])
+        key.public_key().verify(base64.b64decode(proof["Signature"]), material.encode(), ec.ECDSA(hashes.SHA256()))
+        return httpx.Response(400, json={"ResponseMetadata": {"Error": {"Code": "10101", "Data": {
+            "__Message.error": "refresh token is not matched to the client",
+        }}}})
+
+    mock_trae_http(respond)
+    import control_plane
+
+    account["provider"] = "traework"
+    monkeypatch.setattr(control_plane.providers, "get_provider", lambda _: type("Provider", (), {
+        "refresh": staticmethod(token.refresh_account),
+    })())
+    result = asyncio.run(control_plane.refresh_one(account))
+    assert not result["ok"] and "续期令牌与客户端不匹配" in result["message"]
+    assert calls == ["example-" + edition]
+
+
+@pytest.mark.parametrize("config", [None, "{", "[]", '{"iCubeApp": null}', '{"iCubeApp":{"authConfig":{"SOLO":{"stable":"wrong"}}}}'])
+def test_trae_cn_fallback_with_legacy_solo_defaults(config, monkeypatch, tmp_path):
+    from providers.traework import constants, store
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    product = tmp_path / "Programs" / "Trae CN" / "resources" / "app" / "product.json"
+    if config is not None:
+        product.parent.mkdir(parents=True)
+        product.write_text(config, encoding="utf-8")
+    extra = {
+        "auth_path": r"C:\Example\Trae CN\User\globalStorage\storage.json",
+        "client_version": constants.IDE_VERSION, "client_id": constants.CLIENT_ID,
+    }
+    assert store.renewal_client(extra) == (constants.TRAE_CLIENT_ID, "3.4.38", "IDE_PC")
+    extra.update(client_version="3.5.1", client_id="stored-trae-id")
+    assert store.renewal_client(extra) == ("stored-trae-id", "3.5.1", "IDE_PC")
+    assert store.renewal_client({}) == (constants.CLIENT_ID, constants.IDE_VERSION, "SOLO_PC")
+
+
+def test_trae_paste_preserves_edition_and_version():
+    from providers.traework import constants, store
+
+    account = store.parse_credentials({"token": "fixture", "clientId": constants.TRAE_CLIENT_ID,
+                                       "clientVersion": "3.6.2"})
+    assert store.renewal_client(account["extra"]) == (constants.TRAE_CLIENT_ID, "3.6.2", "IDE_PC")
 
 
 def test_refresh_writes_storage_so_reimport_keeps_new_token(isolated_db, monkeypatch, tmp_path):
@@ -1956,7 +2039,7 @@ def test_exchange_2xx_non_dict_json_is_bounded_error(monkeypatch):
 
     monkeypatch.setattr(token.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(token, "_load_device_key", lambda value: object())
-    monkeypatch.setattr(token, "_device_proof", lambda refresh, key: {})
+    monkeypatch.setattr(token, "_device_proof", lambda refresh, key, client_id: {})
     account = {
         "id": 22,
         "access_token": "access",

@@ -39,7 +39,7 @@ if errorlevel 1 (
     call "%BUDDY_CONDA_EXE%" install -n buddy2api python=3.12 -y
     if errorlevel 1 goto conda_error
 )
-call "%BUDDY_CONDA_EXE%" run -n buddy2api python -c "import fastapi, uvicorn, httpx, cryptography" >nul 2>&1
+call "%BUDDY_CONDA_EXE%" run -n buddy2api python -c "import sys, fastapi, uvicorn, httpx, cryptography; __import__('plyvel_next' if sys.version_info >= (3,12) else 'plyvel')" >nul 2>&1
 if errorlevel 1 (
     echo  [Setup] Installing dependencies...
     call "%BUDDY_CONDA_EXE%" run -n buddy2api python -m pip install -r requirements.txt
@@ -65,7 +65,7 @@ if not exist ".venv\Scripts\python.exe" (
     %BASE_PYTHON% -m venv .venv
     if errorlevel 1 goto venv_error
 )
-.venv\Scripts\python.exe -c "import fastapi, uvicorn, httpx, cryptography" >nul 2>&1
+.venv\Scripts\python.exe -c "import sys, fastapi, uvicorn, httpx, cryptography; __import__('plyvel_next' if sys.version_info >= (3,12) else 'plyvel')" >nul 2>&1
 if errorlevel 1 (
     echo  [Setup] Installing dependencies...
     .venv\Scripts\python.exe -m pip install -r requirements.txt
