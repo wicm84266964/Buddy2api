@@ -658,8 +658,12 @@ async def _read_sse(response: httpx.Response, secrets: tuple[str, ...], *,
                     inner = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
             delta = choice["delta"]
             has_output = bool(delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"))
+            finish = choice.get("finish_reason")
+            if not (has_output or (finish and saw_output)) and not _has_valid_usage(item.get("usage")):
+                # Only validated usage from non-output chunks may be aggregated or replayed.
+                item.pop("usage", None)
             saw_output |= has_output
-            saw_finish |= bool(choice.get("finish_reason"))
+            saw_finish |= bool(finish)
             yield _SSEChunk(item, inner, choice, has_output)
 
     if not saw_output or not (saw_done or saw_finish):
@@ -887,14 +891,16 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                                 # Do not expose trailers from an attempt that may still fail.
                                 usage_trailers.append(f"data: {inner}\n\n".encode("utf-8"))
                                 trailer_usage.update(frame_usage)
+                                deferred_usage_keys.difference_update(frame_usage)
                                 continue
                             inner_finish = choice.get("finish_reason")
                             finish = inner_finish or finish
                             if has_output or (inner_finish and output_started):
                                 output_started = True
                                 forwarded_usage.update(frame_usage)
+                                deferred_usage_keys.difference_update(frame_usage)
                                 yield f"data: {inner}\n\n".encode("utf-8")
-                            elif _has_valid_usage(frame_usage):
+                            elif frame_usage:
                                 deferred_usage_keys.update(frame_usage)
             except _SSEFailure as exc:
                 failure = exc.failure
@@ -913,12 +919,12 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
             _log(api_key_info, account, model_name, True, *token_counts(usage), finish, 200, "", t0, usage=usage)
             for trailer in usage_trailers:
                 yield trailer
-            # Supplement only usage omitted with non-output chunks. Keep the
-            # final per-key values, without repeating what the client has seen.
+            # Only supplement final values from validated, non-output chunks.
+            # The resulting subset need not contain a count or credit itself.
             forwarded_usage.update(trailer_usage)
             missing = {key: value for key, value in usage.items()
                        if key in deferred_usage_keys and forwarded_usage.get(key) != value}
-            if _has_valid_usage(missing):
+            if missing:
                 yield f"data: {json.dumps({'choices': [], 'usage': missing})}\n\n".encode("utf-8")
             if output_started:
                 yield b"data: [DONE]\n\n"

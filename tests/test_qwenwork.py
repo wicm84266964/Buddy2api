@@ -691,6 +691,8 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
     "tool-delta-and-finish-with-usage",
     "outer-usage-on-chunk", "inner-usage-overrides-outer",
     "empty-delta-usage", "empty-delta-usage-merge", "empty-delta-usage-before-forwarded",
+    "empty-delta-cached-details", "retry-before-empty-delta-cached-details",
+    "invalid-overwrite-empty-delta-cached-details",
     "retry-after-empty-delta-usage", "error-after-empty-delta-usage",
     "message-only-content", "message-only-tool-call", "message-only-reasoning",
     "content-after-wrapped-done", "content-after-literal-done", "late-chunk-after-output",
@@ -736,6 +738,21 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         empty2 = {**empty_delta, "usage": deferred_usage}
         attempts = [[json.dumps(content), json.dumps(empty1), _qwenwork_envelope(empty2), done, metrics]]
         expected_frames = [content]
+    elif case.endswith("empty-delta-cached-details"):
+        deferred_usage = {"prompt_tokens_details": {"cached_tokens": 7}}
+        content = {**content, "usage": {"prompt_tokens": 10}}
+        usage = {**content["usage"], **deferred_usage}
+        attempts = [[json.dumps(content), json.dumps({**empty_delta, "usage": usage}), "[DONE]"]]
+        expected_frames = [content]
+        if case.startswith("retry-"):
+            attempts.insert(0, [json.dumps({**empty_delta, "usage": {
+                **stale_usage, "prompt_tokens_details": {"cached_tokens": 900},
+            }}), rate_limit])
+            expected_accounts = [1, 2]
+        elif case.startswith("invalid-overwrite-"):
+            attempts[0].insert(-1, json.dumps({**empty_delta, "usage": {
+                "prompt_tokens": True, "prompt_tokens_details": {"cached_tokens": 900},
+            }}))
     elif case == "empty-delta-usage-before-forwarded":
         empty = {**empty_delta, "usage": stale_usage}
         finish = {**finish, "usage": usage}
@@ -858,6 +875,12 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         expected_error = 429 if case == "429-after-done" else 502
 
     logs, accounts, failed, succeeded = [], [], [], []
+    logged_usage = []
+    log_request = chat._log
+
+    def log_with_usage(*args, **kwargs):
+        logged_usage.append(kwargs.get("usage"))
+        log_request(*args, **kwargs)
 
     @asynccontextmanager
     async def slot(account):
@@ -881,6 +904,7 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failed.append(args))
     monkeypatch.setattr(chat.auth_manager, "mark_account_success", succeeded.append)
     monkeypatch.setattr(chat.db, "record_request", logs.append)
+    monkeypatch.setattr(chat, "_log", log_with_usage)
 
     async def run():
         kind, result = await chat.chat_completions({"model": "deepseek-flash", "stream": stream}, None)
@@ -957,7 +981,11 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         assert (logs[-1]["account_id"], logs[-1]["status_code"], logs[-1]["finish_reason"]) == (
             expected_accounts[-1], 200, finish_reason,
         )
-        expected_counts = (0, 0, 0, None) if no_usage else (32, 17, 49, 1.5)
+        if case.endswith("empty-delta-cached-details"):
+            assert logged_usage == ([None] if retried and not stream else []) + [usage]
+            expected_counts = (10, 0, 10, None)
+        else:
+            expected_counts = (0, 0, 0, None) if no_usage else (32, 17, 49, 1.5)
     log = logs[-1]
     assert log["increment_usage"]
     assert (log["prompt_tokens"], log["completion_tokens"], log["total_tokens"], log["credit"]) == expected_counts
