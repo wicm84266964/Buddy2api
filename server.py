@@ -32,6 +32,7 @@ import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
+from starlette._utils import get_route_path
 from starlette.concurrency import run_in_threadpool
 from streaming import ClosingStreamingResponse
 from request_logging import FailureLogMiddleware, bind_request
@@ -47,6 +48,9 @@ import routing
 import rate_limiter
 import control_plane
 import resource_sync
+import workbuddy_login_diagnostics as login_diagnostics
+import workbuddy_login_log_privacy as login_privacy
+from providers.workbuddy import oauth as workbuddy_oauth
 from providers.protocol import KNOWN_CHANNEL_IDS, KNOWN_CHANNEL_SET
 from providers.qclaw.store import default_guid, upsert_account as upsert_qclaw_account
 from reasoning_controls import (
@@ -87,12 +91,31 @@ async def _lifespan(_app):
     context_budget.load_saved_channel_budgets()
     control_plane.start_keepalive()
     try:
+        try:
+            login_diagnostics.startup_probe()
+        except Exception:
+            pass
         yield
     finally:
         await control_plane.stop_keepalive()
 
 
-app = FastAPI(title="Buddy 2 API", version=VERSION, lifespan=_lifespan)
+# The CLI configures logging before importing server:app; main() configures
+# it afterwards. Attach to the logger, not to the configurable handlers.
+login_privacy.install_login_access_filter()
+
+
+class _GatewayApp(FastAPI):
+    async def __call__(self, scope, receive, send):
+        # Carry the exact root-prefixed path to Uvicorn's synchronous access
+        # log call, including responses from the outer ServerErrorMiddleware.
+        if scope["type"] == "http" and login_privacy.is_login_path(get_route_path(scope)):
+            with login_privacy.private_login_access(scope["path"]):
+                return await super().__call__(scope, receive, send)
+        return await super().__call__(scope, receive, send)
+
+
+app = _GatewayApp(title="Buddy 2 API", version=VERSION, lifespan=_lifespan)
 app.add_middleware(FailureLogMiddleware)
 _CORS_ORIGINS = _cors_origins()
 
@@ -144,12 +167,58 @@ def _atomic_write(path: Path, content: str | bytes, mode: int = 0o600):
 async def _request_context(request: Request, call_next):
     management = request.url.path == "/" or request.url.path == "/admin" or request.url.path.startswith("/admin/")
     if LOCAL_MODE and management and not _trusted_local_request(request):
+        workbuddy_oauth.reject_login_request()
         return JSONResponse({"detail": "Local access requires a loopback host and same-origin request"}, status_code=403)
     token = _CURRENT_REQUEST.set(request)
     try:
         return await call_next(request)
     finally:
         _CURRENT_REQUEST.reset(token)
+
+
+class _WorkBuddyLoginDiagnostics:
+    _PHASES = {
+        ("POST", login_privacy.START_PATH): login_diagnostics.Phase.START,
+        ("GET", login_privacy.POLL_PATH): login_diagnostics.Phase.POLL,
+    }
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        phase = self._PHASES.get((scope.get("method"), get_route_path(scope)))
+        if phase is None:
+            return await self.app(scope, receive, send)
+
+        status = None
+
+        async def observe(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        # This wraps the request-context middleware (including the local-mode
+        # guard). Observe status only; never read a body, query, or header.
+        with workbuddy_oauth.login_trace(phase) as trace:
+            try:
+                await self.app(scope, receive, observe)
+            except asyncio.CancelledError:
+                trace.outcome(login_diagnostics.Result.CANCELLED)
+                raise
+            except Exception:
+                trace.outcome(login_diagnostics.Result.INTERNAL_ERROR)
+                if status is None:
+                    # Starlette's outer ServerErrorMiddleware supplies this.
+                    status = 500
+                raise
+            finally:
+                trace.finish(status)
+
+
+app.add_middleware(_WorkBuddyLoginDiagnostics)
 
 
 def _trusted_local_request(request: Request) -> bool:
@@ -870,36 +939,44 @@ def _workbuddy_provider():
     return provider
 
 
-@app.post("/admin/workbuddy/login/start")
+@app.post(login_privacy.START_PATH)
 async def admin_workbuddy_login_start(
     request: Request,
     authorization: str | None = Header(default=None),
 ):
-    _check_admin(authorization)
-    data = await _read_json_object(request, allow_empty=True)
-    realm = str((data or {}).get("realm") or "cn").strip().lower()
-    provider = providers.get_provider("workbuddy-i" if realm == "global" else "workbuddy")
-    if provider is None:
-        raise HTTPException(status_code=400, detail="WorkBuddy channel is not enabled")
-    if realm not in {"cn", "global"}:
-        raise HTTPException(status_code=400, detail="realm must be cn or global")
+    try:
+        _check_admin(authorization)
+        data = await _read_json_object(request, allow_empty=True)
+        realm = str((data or {}).get("realm") or "cn").strip().lower()
+        provider = providers.get_provider("workbuddy-i" if realm == "global" else "workbuddy")
+        if provider is None:
+            raise HTTPException(status_code=400, detail="WorkBuddy channel is not enabled")
+        if realm not in {"cn", "global"}:
+            raise HTTPException(status_code=400, detail="realm must be cn or global")
+    except HTTPException:
+        workbuddy_oauth.reject_login_request()
+        raise
     try:
         return await provider.start_login(realm)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)[:180]) from exc
 
 
-@app.get("/admin/workbuddy/login/poll")
+@app.get(login_privacy.POLL_PATH)
 async def admin_workbuddy_login_poll(
     response: Response,
     state: str = "",
     authorization: str | None = Header(default=None),
 ):
-    _check_admin(authorization)
-    response.headers["Cache-Control"] = "no-store"
-    provider = _workbuddy_provider()
-    if not str(state or "").strip():
-        raise HTTPException(status_code=400, detail="state is required")
+    try:
+        _check_admin(authorization)
+        response.headers["Cache-Control"] = "no-store"
+        provider = _workbuddy_provider()
+        if not str(state or "").strip():
+            raise HTTPException(status_code=400, detail="state is required")
+    except HTTPException:
+        workbuddy_oauth.reject_login_request()
+        raise
     try:
         return await provider.poll_login(state)
     except LookupError as exc:
@@ -2007,7 +2084,9 @@ def main():
         sys.stderr.write("  Admin Token: configured (hidden)\n")
     sys.stderr.write(f"  ========================\n\n")
 
-    config = uvicorn.Config(app, host=host, port=args.port, log_level=args.log_level, proxy_headers=False)
+    config = uvicorn.Config(
+        app, host=host, port=args.port, log_level=args.log_level, proxy_headers=False, access_log=False,
+    )
     server = uvicorn.Server(config)
     bind_runtime_server(server)
     if local_host and not args.no_browser:

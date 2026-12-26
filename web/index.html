@@ -975,6 +975,7 @@ createApp({
 </div>`
 }).component('accs',{props:['token','toast'],setup(p){
   const l=ref([]),ld=ref(true),sa=ref(false),ai=ref(''),nm=ref(''),disc=ref(null),dl=ref(false),scanning=ref(false),adding=ref(false),authPath=ref(''),test=ref(null),claim=ref(null),pkg=ref(null),tl=ref(0),claimingAll=ref(false),officialRefreshing=ref(false),checkins=ref({}),checkinSummary=ref(null),checkinLoading=ref(false),busy=ref({}),discChannel=ref('workbuddy'),channels=ref([{id:'workbuddy',display_name:'WorkBuddy 国内版'},{id:'workbuddy-i',display_name:'WorkBuddy 国际版'},{id:'qwenwork',display_name:'QwenWork / 千问办公'},{id:'qoder',display_name:'Qoder 中国版'},{id:'qoder-i',display_name:'Qoder 国际版'},{id:'traework',display_name:'TraeWork'},{id:'loomy',display_name:'Loomy'},{id:'xiaohuanxiong',display_name:'小浣熊'}]),catalogs=ref({}),importSummary=ref([]),login=ref(null),loginRealm=ref('cn'),loginBusy=ref(false),keeping=ref(false),keep=ref(null),rowMenu=ref(0),rowMenuPos=ref({top:0,left:0});
+  const loginHidden=ref(false);
   let loginPopup=null,loginTimer=null;
   const filters=reactive({q:'',status:'all',claim:'all',sort:'order'});
   function hydrate(a){return {...a,_weight:a.weight||1,_baseWeight:a.weight||1,_priority:a.priority||0,_urgency:a.urgency_days??'',_creditSnapshot:a.credit_snapshot||a.credit_limit||0,_basePriority:a.priority||0,_baseUrgency:a.urgency_days??'',_baseCreditSnapshot:a.credit_snapshot||a.credit_limit||0}}
@@ -1000,7 +1001,12 @@ createApp({
     try{
       for(const c of targets){
         const label=c.display_name||c.id;
-        try{const r=await importDetected(c.id,path);results.push(label+'：'+(r.empty?'未检测到有效登录':'导入 '+r.imported+' / 更新 '+r.updated+' / 跳过 '+r.skipped))}
+        try{
+          const r=await importDetected(c.id,path);
+          const reasons=r.skip_reasons||{};
+          const explanation=[reasons.expired&&('已过期 '+reasons.expired),reasons.older&&('保留较新登录 '+reasons.older)].filter(Boolean).join('，');
+          results.push(label+'：'+(r.empty?'未检测到有效登录':'导入 '+r.imported+' / 更新 '+r.updated+' / 跳过 '+r.skipped+(explanation?'（'+explanation+'）':'')))
+        }
         catch(e){results.push(label+'：导入失败');p.toast(label+'：'+apiErr(e,'导入失败'),'err')}
       }
       importSummary.value=results;await load();await discover(authPath.value);
@@ -1013,12 +1019,70 @@ createApp({
   async function openPackages(a){if(!a.official_resource&&!busyKey(a.id,'resource'))await refreshResource(a,true);pkg.value={account:a,resource:a.official_resource||{ok:false,message:'未获取官方额度',packages:[]}}}
   async function refreshPackages(){if(!pkg.value)return;const r=await refreshResource(pkg.value.account,true);pkg.value={account:pkg.value.account,resource:r||pkg.value.account.official_resource||pkg.value.resource}}
   async function ref2(a){await withBusy(a,'refresh',async()=>{try{const r=await api.post('/admin/accounts/'+a.id+'/refresh',{},p.token);const failed=r.ok===false||r.status==='failed';p.toast(failed?(r.message||'续期失败'):'续期成功',failed?'err':'ok');await load()}catch(e){p.toast(apiErr(e,'刷新失败'),'err')}})}
-  function stopLoginPoll(){if(loginTimer){clearInterval(loginTimer);loginTimer=null}}
-  function closeLogin(){stopLoginPoll();if(loginPopup&&!loginPopup.closed){try{loginPopup.close()}catch(err){}}loginPopup=null;login.value=null;loginBusy.value=false}
-  function openLogin(){loginRealm.value=discChannel.value==='workbuddy-i'?'global':'cn';login.value={phase:'ready',message:loginRealm.value==='global'?'将打开国际站 workbuddy.ai':'将打开国内站 codebuddy.cn'};}
+  function stopLoginPoll(){
+    if(loginTimer!==null){clearTimeout(loginTimer);loginTimer=null}
+  }
+  function cancelLogin(){
+    stopLoginPoll();
+    if(loginPopup){try{loginPopup.close()}catch(err){}}
+    loginPopup=null;login.value=null;loginBusy.value=false;loginHidden.value=false;
+  }
+  function closeLogin(){
+    if(login.value?.phase==='waiting'||loginBusy.value){loginHidden.value=true;return}
+    cancelLogin();
+  }
+  function openLogin(){
+    loginHidden.value=false;
+    if(login.value)return;
+    loginRealm.value=discChannel.value==='workbuddy-i'?'global':'cn';
+    login.value={phase:'ready',message:loginRealm.value==='global'?'将打开国际站 workbuddy.ai':'将打开国内站 codebuddy.cn'};
+  }
   async function adminJson(method,path,body){const h={'Content-Type':'application/json'};if(p.token)h.Authorization='Bearer '+p.token;const r=await fetch(path,{method,headers:h,body:body==null?undefined:JSON.stringify(body),credentials:'same-origin'});let data={};try{data=await r.json()}catch(err){data={}}if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:apiErr(new Error(String(r.status)),'请求失败'));return data}
-  async function startLogin(){if(loginBusy.value)return;loginBusy.value=true;stopLoginPoll();const popup=window.open('about:blank','buddy2api-workbuddy-login');loginPopup=popup;try{const r=await adminJson('POST','/admin/workbuddy/login/start',{realm:loginRealm.value});if(!r.url)throw new Error('没有拿到登录地址');if(popup){try{popup.opener=null}catch(err){}popup.location=r.url}login.value={phase:'waiting',state:r.state,url:r.url,realm:r.realm,message:popup?'请在打开的页面完成登录':'浏览器拦截了弹窗，请使用下面的链接'};loginTimer=setInterval(pollLogin,3000);pollLogin()}catch(e){if(popup&&!popup.closed){try{popup.close()}catch(err){}}login.value={phase:'error',message:e.message||'无法开始登录'}}loginBusy.value=false}
-  async function pollLogin(){const state=login.value&&login.value.state;if(!state)return;try{const r=await adminJson('GET','/admin/workbuddy/login/poll?state='+encodeURIComponent(state)+'&_='+Date.now());if(!login.value||login.value.state!==state)return;if(r.done){stopLoginPoll();const name=r.nickname||r.uid_masked||'账号';login.value={...login.value,phase:'done',message:(r.updated?'已更新 ':'已添加 ')+name};p.toast(r.updated?'登录态已更新':'账号已添加','ok');await load()}else{login.value={...login.value,phase:'waiting',message:r.message||'等待浏览器登录完成'}}}catch(e){stopLoginPoll();if(login.value)login.value={...login.value,phase:'error',message:e.message||'登录状态读取失败'}}}
+  async function startLogin(){
+    if(loginBusy.value||login.value?.phase==='waiting')return;
+    loginBusy.value=true;stopLoginPoll();
+    login.value={phase:'starting',message:'正在打开登录页'};
+    const current=login.value;
+    try{
+      const popup=window.open('about:blank','buddy2api-workbuddy-login');
+      loginPopup=popup;
+      const r=await adminJson('POST','/admin/workbuddy/login/start',{realm:loginRealm.value});
+      if(login.value!==current)return;
+      if(!r.url||!r.state)throw new Error('没有拿到登录地址');
+      if(popup){try{popup.opener=null}catch(err){}popup.location=r.url}
+      Object.assign(current,{phase:'waiting',state:r.state,url:r.url,realm:r.realm,
+        message:popup?'请在打开的页面完成登录，可收起此窗口':'浏览器拦截了弹窗，请使用下面的链接'});
+      pollLogin(current);
+    }catch(e){
+      if(login.value!==current)return;
+      if(loginPopup){try{loginPopup.close()}catch(err){}}
+      login.value={phase:'error',message:e.message||'无法开始登录'};
+      if(loginHidden.value)p.toast(login.value.message,'err');
+    }finally{
+      if(login.value===current||login.value?.phase==='error')loginBusy.value=false;
+    }
+  }
+  async function pollLogin(current){
+    if(login.value!==current||current.phase!=='waiting')return;
+    try{
+      const r=await adminJson('GET','/admin/workbuddy/login/poll?state='+encodeURIComponent(current.state)+'&_='+Date.now());
+      if(login.value!==current)return;
+      if(!r.done){
+        current.message=r.message||'等待浏览器登录完成';
+        loginTimer=setTimeout(()=>pollLogin(current),3000);
+        return;
+      }
+      const name=r.nickname||r.uid_masked||'账号';
+      login.value={phase:'done',message:(r.updated?'已更新 ':'已添加 ')+name};
+      p.toast(r.updated?'登录态已更新':'账号已添加','ok');
+      if(loginHidden.value)cancelLogin();
+      await load();
+    }catch(e){
+      if(login.value!==current)return;
+      login.value={phase:'error',message:e.message||'登录状态读取失败'};
+      if(loginHidden.value)p.toast(login.value.message,'err');
+    }
+  }
   async function keepaliveAll(){if(keeping.value)return;keeping.value=true;try{const r=await adminJson('POST','/admin/accounts/keepalive-all',{});keep.value={summary:r,results:r.results||[]};p.toast(r.message||'续期并领取完成',r.ok===false?'err':'ok');await load()}catch(e){const msg=String(e.message||'');p.toast(msg==='405'||msg==='404'||msg==='Method Not Allowed'?'当前服务还是旧进程，请重启后再点一键续期并领取':(msg||'续期并领取失败'),'err')}keeping.value=false}
   function keepText(r){if(r.ok)return '已续期';if(r.skipped)return r.message||'已跳过';if(r.reason==='session_dead')return r.message||'登录失效';return r.message||'失败'}
   function claimOf(r){const rows=(keep.value&&keep.value.summary&&keep.value.summary.claim&&keep.value.summary.claim.results)||[];const hit=rows.find(x=>Number(x.account_id)===Number(r.account_id));return hit||{ok:true,skipped:true,message:'不支持领取'}}
@@ -1115,7 +1179,7 @@ createApp({
   function queueMenuClose(){setTimeout(closeRowMenu,0)}
   function toggleRowMenu(id,ev){if(rowMenu.value===id){closeRowMenu();return}const box=ev.currentTarget.getBoundingClientRect();const menuH=156,menuW=148;let top=box.bottom+4;if(top+menuH>window.innerHeight-8)top=Math.max(8,box.top-menuH-4);rowMenu.value=id;rowMenuPos.value={top,left:Math.max(8,box.right-menuW)}}
   function onDocClick(){closeRowMenu()}
-  onMounted(()=>{loadChannels();loadCatalogs();load(true);discover();document.addEventListener('click',onDocClick)});onUnmounted(()=>{closeLogin();document.removeEventListener('click',onDocClick)});return{l,visibleAccounts,filters,ld,sa,ai,nm,disc,dl,scanning,adding,authPath,test,testModels,claim,pkg,tl,claimingAll,officialRefreshing,checkins,checkinSummary,checkinLoading,busyKey,dirty,load,loadCheckins,discover,scan,importSummary,add,ref2,saveMeta,putMeta,mergeRouting,dirtyRows,accountSaving,saveAllDirty,resetUrgency,canResetUrgency,toggle,openTest,closeTest,runTest,claimOne,claimAll,keepaliveAll,refreshAllResources,openPackages,refreshPackages,del,fmt,size,credit,tok,creditPct,claimText,keepText,claimOf,officialSpendable,pkgAmount,officialBalance,officialHasValue,officialMain,officialMeta,cacheAge,officialWarn,checkinClass,checkinText,tokenLife,urgencyDays,urgencyLabel,urgencyDailyText,expDaysText,resetClock,URGENCY_DAILY_TITLE,refreshLife,shortTime,expireText,pkgBadge,pkgStatusText,pkgStatusClass,clearPath,I,discChannel,channels,login,loginRealm,loginBusy,keeping,keep,openLogin,startLogin,closeLogin,rowMenu,rowMenuPos,toggleRowMenu,closeRowMenu,queueMenuClose}
+  onMounted(()=>{loadChannels();loadCatalogs();load(true);discover();document.addEventListener('click',onDocClick)});onUnmounted(()=>{cancelLogin();document.removeEventListener('click',onDocClick)});return{l,visibleAccounts,filters,ld,sa,ai,nm,disc,dl,scanning,adding,authPath,test,testModels,claim,pkg,tl,claimingAll,officialRefreshing,checkins,checkinSummary,checkinLoading,busyKey,dirty,load,loadCheckins,discover,scan,importSummary,add,ref2,saveMeta,putMeta,mergeRouting,dirtyRows,accountSaving,saveAllDirty,resetUrgency,canResetUrgency,toggle,openTest,closeTest,runTest,claimOne,claimAll,keepaliveAll,refreshAllResources,openPackages,refreshPackages,del,fmt,size,credit,tok,creditPct,claimText,keepText,claimOf,officialSpendable,pkgAmount,officialBalance,officialHasValue,officialMain,officialMeta,cacheAge,officialWarn,checkinClass,checkinText,tokenLife,urgencyDays,urgencyLabel,urgencyDailyText,expDaysText,resetClock,URGENCY_DAILY_TITLE,refreshLife,shortTime,expireText,pkgBadge,pkgStatusText,pkgStatusClass,clearPath,I,discChannel,channels,login,loginRealm,loginBusy,loginHidden,keeping,keep,openLogin,startLogin,closeLogin,cancelLogin,rowMenu,rowMenuPos,toggleRowMenu,closeRowMenu,queueMenuClose}
 },template:`
 <div>
   <div class="phead"><h1>账号管理</h1><p>浏览器登录 · 一键续期并领取 · 失败自动切换</p></div>
@@ -1136,7 +1200,7 @@ createApp({
           </div>
           <div class="action-row pair">
             <button class="btn s" @click="discover(authPath)" :disabled="dl||scanning"><span v-html="I.refresh"></span>重新检测</button>
-            <button class="btn s pri" @click="openLogin">浏览器登录</button>
+            <button class="btn s pri" @click="openLogin">{{login?.phase==='waiting'?'查看登录进度':(login?.phase==='error'?'登录失败，重试':'浏览器登录')}}</button>
           </div>
         </div>
       </div>
@@ -1168,7 +1232,7 @@ createApp({
         </div>
         <div class="detect-files">
           <table class="mini-table" v-if="disc?.files?.length"><thead><tr><th>文件</th><th>状态</th><th>UID</th><th>域名</th><th>修改时间</th><th>大小</th><th>目录</th></tr></thead><tbody>
-            <tr v-for="f in disc.files" :key="f.path"><td><div style="font-weight:600">{{f.account_name||f.name}}</div><div class="mono" :title="f.path">{{f.name}}</div></td><td><span class="badge" :class="f.valid?(f.already_imported?'inactive':'ok'):'err'">{{f.valid?(f.already_imported?'已导入':'可导入'):'无效'}}</span></td><td class="mono">{{f.uid_masked||'-'}}</td><td>{{f.domain||'-'}}</td><td class="mono">{{fmt(f.mtime)}}</td><td>{{size(f.size)}}</td><td class="mono" :title="f.dir">{{f.dir}}</td></tr>
+            <tr v-for="f in disc.files" :key="f.path"><td><div style="font-weight:600">{{f.account_name||f.name}}</div><div class="mono" :title="f.path">{{f.name}}</div></td><td><span class="badge" :class="f.valid?(f.already_imported?'inactive':'ok'):'err'">{{f.valid?(f.already_imported?'已导入':'可导入'):'无效'}}</span><div v-if="!f.valid&&f.channel==='loomy'" class="hint">{{f.reason}}</div></td><td class="mono">{{f.uid_masked||'-'}}</td><td>{{f.domain||'-'}}</td><td class="mono">{{fmt(f.mtime)}}</td><td>{{size(f.size)}}</td><td class="mono" :title="f.dir">{{f.dir}}</td></tr>
           </tbody></table>
           <div class="empty" style="padding:18px" v-else>未检测到当前通道的登录文件</div>
         </div>
@@ -1193,7 +1257,21 @@ createApp({
     <div class="hint" style="margin-top:8px">测试会对该账号发送一次极短请求，并记入请求日志。</div>
   </div><div class="modal-f"><button class="btn" @click="closeTest" :disabled="tl===test.id">关闭</button><button class="btn pri" @click="runTest" :disabled="tl===test.id">{{tl===test.id?'测试中':'开始测试'}}</button></div></div></div>
   <div class="ov" v-if="keep" @click.self="keep=null"><div class="modal"><div class="modal-h"><h3>一键续期并领取</h3><button class="x" @click="keep=null">&times;</button></div><div class="modal-b"><div class="testbox" v-if="keep.summary"><div class="row"><span>账号</span><span>{{keep.summary.total}}</span></div><div class="row"><span>已续期</span><span>{{keep.summary.refreshed}}</span></div><div class="row"><span>本次领取</span><span>{{keep.summary.claimed||0}}</span></div><div class="row"><span>今日已领</span><span>{{keep.summary.already_claimed||0}}</span></div><div class="row"><span>失败</span><span>{{(keep.summary.failed||0)+(keep.summary.claim_failed||0)}}</span></div></div><table class="mini-table" style="margin-top:10px" v-if="keep.results?.length"><thead><tr><th>账号</th><th>通道</th><th>续期</th><th>领取</th></tr></thead><tbody><tr v-for="r in keep.results" :key="r.account_id+'-'+r.provider"><td>{{r.account_name}}</td><td>{{r.provider||r.channel}}</td><td><span class="badge" :class="r.ok?'ok':(r.skipped?'inactive':'err')">{{keepText(r)}}</span></td><td><span class="badge" :class="claimOf(r).ok?(claimOf(r).skipped?'inactive':'ok'):'err'">{{claimOf(r).skipped?(claimOf(r).message||'未领取'):claimText(claimOf(r))}}</span></td></tr></tbody></table><div class="hint" style="margin-top:8px">这是手动操作。定时续期和定时领取在设置页，默认关闭。续期和领取分开：续期失败时，访问令牌没过期仍可能显示今日已领。网络抖动不会把账号标成过期。</div></div><div class="modal-f"><button class="btn pri" @click="keep=null">关闭</button></div></div></div>
-  <div class="ov" v-if="login" @click.self="closeLogin"><div class="modal"><div class="modal-h"><h3>浏览器登录 WorkBuddy</h3><button class="x" @click="closeLogin">&times;</button></div><div class="modal-b"><div class="hint">国内通道打开 codebuddy.cn，国际通道打开 workbuddy.ai。请先在上方选择对应通道。凭证只写入本机加密库，页面不显示 token。</div><div class="testbox" v-if="login.message"><div class="msg">{{login.message}}</div></div><div class="hint" v-if="login.url" style="margin-top:8px"><a :href="login.url" target="_blank" rel="noopener noreferrer">如果没有弹出窗口，点这里打开登录页</a></div></div><div class="modal-f"><button class="btn" @click="closeLogin">关闭</button><button class="btn pri" @click="startLogin" :disabled="loginBusy||login.phase==='waiting'">{{loginBusy?'打开中':(login.phase==='waiting'?'等待登录':'打开登录页')}}</button></div></div></div>
+  <div class="ov" v-if="login&&!loginHidden" @click.self="closeLogin">
+    <div class="modal">
+      <div class="modal-h"><h3>浏览器登录 WorkBuddy</h3><button class="x" @click="closeLogin">&times;</button></div>
+      <div class="modal-b">
+        <div class="hint">扫码后自动保存，无需再导入文件。等待期间请保留账号管理页面。</div>
+        <div class="testbox" v-if="login.message"><div class="msg">{{login.message}}</div></div>
+        <div class="hint" v-if="login.url" style="margin-top:8px"><a :href="login.url" target="_blank" rel="noopener noreferrer">打开登录页</a></div>
+      </div>
+      <div class="modal-f">
+        <button v-if="login.phase==='waiting'||loginBusy" class="btn" @click="cancelLogin">取消登录</button>
+        <button class="btn" @click="closeLogin">{{login.phase==='waiting'||loginBusy?'收起':'关闭'}}</button>
+        <button v-if="!loginBusy&&login.phase!=='waiting'" class="btn pri" @click="startLogin">{{login.phase==='done'?'登录其他账号':'打开登录页'}}</button>
+      </div>
+    </div>
+  </div>
   <div class="ov" v-if="sa" @click.self="sa=false"><div class="modal"><div class="modal-h"><h3>高级手动添加</h3><button class="x" @click="sa=false">&times;</button></div><div class="modal-b"><div class="field"><label>名称</label><input v-model="nm" placeholder="可选"/></div><div class="field"><label>Auth JSON</label><textarea v-model="ai" placeholder="粘贴 .info 文件内容"></textarea><div class="hint">只有自动检测失败时才需要手动粘贴完整 JSON。</div></div></div><div class="modal-f"><button class="btn" @click="sa=false" :disabled="adding">取消</button><button class="btn pri" @click="add" :disabled="adding">{{adding?'添加中':'添加'}}</button></div></div></div>
 </div>`
 }).component('keys',{props:['token','toast'],setup(p){

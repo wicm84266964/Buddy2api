@@ -27,6 +27,7 @@ import httpx
 from tls_context import TLS_CONTEXT
 
 import database as db
+import workbuddy_login_diagnostics as login_diag
 import fingerprint
 import routing
 
@@ -279,7 +280,7 @@ def find_auth_files(auth_dir: Optional[str] = None) -> list[Path]:
     return _dedupe_paths(files)
 
 
-def _safe_auth_file_meta(path: Path, existing_uids: set[str]) -> dict:
+def _safe_auth_file_meta(path: Path, existing_uids: set[tuple[str, str]]) -> dict:
     meta = {
         "name": path.name,
         "path": str(path),
@@ -336,7 +337,7 @@ def _safe_auth_file_meta(path: Path, existing_uids: set[str]) -> dict:
         "uid_masked": _mask_value(uid),
         "domain": auth.get("domain", DEFAULT_DOMAIN),
         "expires_at": auth.get("expiresAt", 0),
-        "already_imported": bool(uid and uid in existing_uids),
+        "already_imported": bool(uid and (workbuddy_channel_for_domain(auth.get("domain") or ""), uid) in existing_uids),
     })
     return meta
 
@@ -364,7 +365,10 @@ def discover_auth_files(auth_dir: Optional[str] = None) -> dict:
             "file_count": len(info_files),
         })
 
-    existing_uids = {a.get("uid", "") for a in db.list_accounts() if a.get("uid")}
+    existing_uids = {
+        (workbuddy_channel_for_domain(a.get("domain") or ""), a["uid"])
+        for a in db.list_accounts() if a.get("uid") and a.get("provider") in {"workbuddy", "workbuddy-i"}
+    }
     files = [_safe_auth_file_meta(f, existing_uids) for f in find_auth_files(auth_dir)]
     return {
         "dirs": dirs,
@@ -495,58 +499,108 @@ def parse_auth_file(path: Path) -> Optional[dict]:
     }
 
 
-def import_auth_file(path: Path) -> Optional[int]:
-    """扫描并导入 auth 文件到数据库。如果 uid 已存在则更新。"""
+def _workbuddy_row(uid: str, channel: str) -> dict | None:
+    # Older browser logins could be saved as "workbuddy" with a global domain.
+    if not uid:
+        return None
+    for provider in (channel, "workbuddy" if channel == "workbuddy-i" else "workbuddy-i"):
+        for row in db.list_accounts(provider=provider):
+            if row.get("uid") == uid and workbuddy_channel_for_domain(row.get("domain") or "") == channel:
+                return row
+    return None
+
+
+def _file_skip_reason(parsed: dict, existing: dict | None, modified_ms: int) -> str:
+    now = int(time.time() * 1000)
+    access = parsed["expires_at"]
+    refresh = parsed["refresh_expires_at"] if parsed.get("refresh_token") else 0
+    if access and access <= now and not (parsed.get("refresh_token") and (not refresh or refresh > now)):
+        return "expired"
+    if not existing:
+        return ""
+    # A browser login can issue a shorter-lived token than an old desktop
+    # session. Expiry alone must not let that old file undo a newer login.
+    extra = existing.get("extra") or {}
+    if extra.get("browser_login_at_ms") and modified_ms <= extra["browser_login_at_ms"]:
+        return "older"
+    current = epoch_ms(existing.get("expires_at"))
+    current_refresh = epoch_ms(existing.get("refresh_expires_at")) if existing.get("refresh_token") else 0
+    if current > now and access < current:
+        return "older"
+    if current_refresh > now and refresh < current_refresh and (access <= current or refresh <= now):
+        return "older"
+    if (access, refresh) == (current, current_refresh) and modified_ms < (extra.get("auth_file_mtime_ms") or 0):
+        return "older"
+    return ""
+
+
+def import_workbuddy_file(path: Path, *, channel: str | None = None) -> tuple[str, int | None]:
+    """All desktop file imports share the same compare-and-save as the panel."""
+    started = login_diag.start_timer()
+    try:
+        modified_ms = path.stat().st_mtime_ns // 1_000_000
+    except OSError:
+        login_diag.file_import(login_diag.Result.SKIPPED_INVALID, started)
+        return "invalid", None
     parsed = parse_auth_file(path)
     if not parsed:
-        return None
+        login_diag.file_import(login_diag.Result.SKIPPED_INVALID, started)
+        return "invalid", None
+    provider = workbuddy_channel_for_domain(parsed.get("domain") or "")
+    if channel and channel != provider:
+        login_diag.file_import(login_diag.Result.SKIPPED_INVALID, started)
+        return "invalid", None
+    parsed["provider"] = provider
+    for field in ("expires_at", "refresh_expires_at"):
+        parsed[field] = epoch_ms(parsed.get(field))
+    with _lock:
+        row = _workbuddy_row(parsed.get("uid"), provider)
+        reason = _file_skip_reason(parsed, row, modified_ms)
+        if reason:
+            result = login_diag.Result.SKIPPED_EXPIRED if reason == "expired" else login_diag.Result.SKIPPED_OLDER
+            login_diag.file_import(result, started)
+            return reason, None
+        extra = dict(row.get("extra") or {}) if row else {}
+        extra.update(auth_path=str(path.resolve()), auth_file_mtime_ms=modified_ms)
+        parsed["extra"] = extra
+        if row:
+            aid = row["id"]
+            patch = {key: parsed[key] for key in (
+                "access_token", "refresh_token", "expires_at", "refresh_expires_at",
+                "session_state", "extra", "nickname", "phone", "provider", "domain",
+            )}
+            if row.get("status") == "expired":
+                patch["status"] = "active"
+            db.update_account(aid, patch)
+            clear_session_dead(aid)
+            written = login_diag.WriteResult.UPDATED
+        else:
+            aid = db.add_account(parsed)
+            written = login_diag.WriteResult.INSERTED
+    login_diag.file_import(login_diag.Result.SAVED, started, written)
+    return ("updated" if row else "imported"), aid
 
-    # 检查是否已存在（按 uid 去重）
-    existing = db.list_accounts()
-    for acc in existing:
-        if acc.get("uid") == parsed["uid"]:
-            db.update_account(acc["id"], parsed)
-            return acc["id"]
 
-    return db.add_account(parsed)
+def import_auth_file(path: Path) -> Optional[int]:
+    return import_workbuddy_file(path)[1]
+
+
+def count_workbuddy_import(result: dict, outcome: str) -> None:
+    if outcome in ("imported", "updated"):
+        result[outcome] += 1
+        return
+    result["skipped"] += 1
+    if outcome in ("expired", "older"):
+        reasons = result.setdefault("skip_reasons", {})
+        reasons[outcome] = reasons.get(outcome, 0) + 1
 
 
 def auto_scan_and_import(auth_dir: Optional[str] = None) -> dict:
-    """自动扫描本机 auth 文件并导入。返回 {imported, updated, skipped}。"""
+    """自动扫描本机 auth 文件并导入。"""
     result = {"imported": 0, "updated": 0, "skipped": 0, "errors": []}
-    existing_by_uid = {
-        account.get("uid"): account
-        for account in db.list_accounts()
-        if account.get("uid")
-    }
-    for f in find_auth_files(auth_dir):
-        parsed = parse_auth_file(f)
-        if not parsed:
-            result["skipped"] += 1
-            continue
-        existing = existing_by_uid.get(parsed.get("uid"))
-        if existing:
-            patch = {
-                key: parsed[key]
-                for key in (
-                    "access_token",
-                    "refresh_token",
-                    "expires_at",
-                    "refresh_expires_at",
-                    "session_state",
-                    "nickname",
-                    "name",
-                    "phone",
-                )
-                if key in parsed
-            }
-            db.update_account(existing["id"], patch)
-            result["updated"] += 1
-        else:
-            aid = db.add_account(parsed)
-            if parsed.get("uid"):
-                existing_by_uid[parsed["uid"]] = {**parsed, "id": aid}
-            result["imported"] += 1
+    for path in find_auth_files(auth_dir):
+        outcome, _ = import_workbuddy_file(path)
+        count_workbuddy_import(result, outcome)
     return result
 
 
@@ -717,18 +771,19 @@ async def refresh_token(account: dict) -> bool:
 
 
 def upsert_login_account(parsed: dict) -> dict:
-    """Insert or update a WorkBuddy account from browser login. Keeps weight and priority."""
+    """Serialize browser saves with the scanner's read/compare/write cycle."""
+    with _lock:
+        return _save_browser_login(dict(parsed))
+
+
+def _save_browser_login(parsed: dict) -> dict:
     uid = str(parsed.get("uid") or "").strip()
     channel = workbuddy_channel_for_domain(str(parsed.get("domain") or ""))
     parsed["provider"] = channel
-    existing = next(
-        (
-            row
-            for row in db.list_accounts(provider="workbuddy") + db.list_accounts(provider="workbuddy-i")
-            if row.get("uid") == uid
-        ),
-        None,
-    )
+    existing = _workbuddy_row(uid, channel)
+    extra = dict(existing.get("extra") or {}) if existing else {}
+    extra["browser_login_at_ms"] = int(time.time() * 1000)
+    parsed["extra"] = extra
     if existing:
         patch = {
             "access_token": parsed.get("access_token") or existing.get("access_token") or "",
@@ -737,11 +792,13 @@ def upsert_login_account(parsed: dict) -> dict:
             "refresh_expires_at": parsed.get("refresh_expires_at") or existing.get("refresh_expires_at") or 0,
             "domain": parsed.get("domain") or existing.get("domain") or DEFAULT_DOMAIN,
             "provider": channel,
+            "extra": extra,
             "status": "active",
         }
         if parsed.get("nickname"):
             patch["nickname"] = parsed["nickname"]
-            patch["name"] = parsed.get("name") or parsed["nickname"]
+            if not existing.get("name") or existing["name"] == existing.get("nickname"):
+                patch["name"] = parsed.get("name") or parsed["nickname"]
         if parsed.get("enterprise_id"):
             patch["enterprise_id"] = parsed["enterprise_id"]
         if parsed.get("phone"):
@@ -751,7 +808,7 @@ def upsert_login_account(parsed: dict) -> dict:
         db.update_account(existing["id"], patch)
         clear_session_dead(existing["id"])
         return {"id": existing["id"], "updated": True}
-    aid = db.add_account({**parsed, "provider": "workbuddy", "status": "active"})
+    aid = db.add_account({**parsed, "status": "active"})
     return {"id": aid, "updated": False}
 
 

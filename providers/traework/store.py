@@ -7,14 +7,20 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 from credential_crypto import CredentialCryptoError
 from providers.traework.constants import (
     AUTH_DEVICE_PREFIX,
     AUTH_STORAGE_KEY,
     CHANNEL_ID,
+    CLIENT_ID,
     IDE_VERSION,
+    PLATFORM_CODE,
     STORAGE_FILENAME,
+    TRAE_APP_VERSION,
+    TRAE_CLIENT_ID,
+    TRAE_PLATFORM_CODE,
     UG_API,
 )
 from providers.traework.crypto import decrypt_tc_b64, encrypt_tc_b64
@@ -65,6 +71,60 @@ def traework_auth_dirs() -> list[Path]:
             seen.add(key)
             out.append(item)
     return out
+
+
+class RenewalClient(NamedTuple):
+    client_id: str
+    version: str
+    platform: str
+
+
+def renewal_client(extra: dict) -> RenewalClient:
+    """Resolve one coherent client for both request fields and the device proof."""
+    source = Path(str(extra.get("auth_path") or extra.get("source") or "").replace("\\", "/"))
+    product = source.parent.parent.parent.name.casefold() if source.name == STORAGE_FILENAME else ""
+    client_id = str(extra.get("client_id") or "").strip()
+    version = str(extra.get("client_version") or "").strip()
+    known_source = product in {"trae cn", "trae solo cn"}
+    is_ide = product == "trae cn" if known_source else (
+        client_id == TRAE_CLIENT_ID or
+        (client_id != CLIENT_ID and extra.get("platform_code") == TRAE_PLATFORM_CODE)
+    )
+    if is_ide:
+        edition, folder, platform = "TRAE", "Trae CN", TRAE_PLATFORM_CODE
+        if not client_id or client_id == CLIENT_ID:
+            client_id = TRAE_CLIENT_ID
+        if not version or version == IDE_VERSION:
+            version = TRAE_APP_VERSION
+    else:
+        edition, folder, platform = "SOLO", "TRAE SOLO CN", PLATFORM_CODE
+        if not client_id or client_id == TRAE_CLIENT_ID:
+            client_id = CLIENT_ID
+        version = version or IDE_VERSION
+    if not known_source:
+        return RenewalClient(client_id, version, platform)
+
+    for key, suffix in (("LOCALAPPDATA", "Programs"), ("ProgramFiles", "")):
+        if not os.environ.get(key):
+            continue
+        path = Path(os.environ[key]) / suffix / folder / "resources" / "app" / "product.json"
+        try:
+            config = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(config, dict):
+            continue
+        app_version = config.get("appVersion")
+        if isinstance(app_version, str) and app_version.strip():
+            version = app_version.strip()
+        try:
+            stable = config["iCubeApp"]["authConfig"][edition]["stable"]
+        except (KeyError, TypeError):
+            stable = None
+        if isinstance(stable, str) and stable.strip():
+            client_id = stable.strip()
+        break
+    return RenewalClient(client_id, version, platform)
 
 
 def ms_to_iso(value: int) -> str:
@@ -155,8 +215,12 @@ def session_to_account(document: dict, storage: dict | None = None, source: str 
         "user_tag": str(account.get("userTag") or ""),
         "store_region": str(account.get("storeRegion") or ""),
         "source": source or "import",
-        "client_version": IDE_VERSION,
+        "client_version": str(document.get("clientVersion") or IDE_VERSION),
     }
+    if document.get("client_id") or document.get("clientId"):
+        extra["client_id"] = str(document.get("client_id") or document.get("clientId"))
+    extra["platform_code"] = document.get("platform_code") or document.get("platformCode")
+    extra["client_id"], extra["client_version"], extra["platform_code"] = renewal_client(extra)
     return {
         "name": name or f"traework-{(uid or 'user')[:8]}",
         "uid": uid,
@@ -178,6 +242,9 @@ def parse_credentials(body: dict) -> dict:
     nested = body.get("account") if isinstance(body.get("account"), dict) else {}
     document = {
         "token": body.get("token") or body.get("access_token") or "",
+        "clientVersion": body.get("clientVersion") or body.get("client_version"),
+        "clientId": body.get("clientId") or body.get("client_id"),
+        "platformCode": body.get("platformCode") or body.get("platform_code"),
         "refreshToken": body.get("refreshToken") or body.get("refresh_token") or "",
         "expiredAt": body.get("expiredAt") or body.get("expires_at"),
         "refreshExpiredAt": body.get("refreshExpiredAt") or body.get("refresh_expires_at"),

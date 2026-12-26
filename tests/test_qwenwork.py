@@ -680,6 +680,7 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("case", [
     "wrapped-empty-choices", "wrapped-missing-choices", "bare-before-done", "bare-after-done",
+    "wrapped-raw-usage", "bare-raw-usage", "nested-raw-usage", "invalid-raw-usage",
     "empty-envelopes", "metrics-at-eof", "usage-before-content", "unknown-after-done",
     "unknown-after-literal-done", "unknown-after-finish",
     "wrapped-unknown", "usage-with-unknown-key", "usage-with-null-choices", "usage-not-object",
@@ -690,6 +691,8 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
     "empty-envelope-with-usage-no-terminal", "empty-envelope-with-usage-429", "unexpected-finish-429",
     "tool-delta-and-finish-with-usage",
     "outer-usage-on-chunk", "inner-usage-overrides-outer",
+    "provider-metadata-on-finish-usage",
+    "provider-finish-without-delta",
     "empty-delta-usage", "empty-delta-usage-merge", "empty-delta-usage-before-forwarded",
     "empty-delta-cached-details", "retry-before-empty-delta-cached-details",
     "invalid-overwrite-empty-delta-cached-details",
@@ -715,7 +718,9 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     trailer = {"usage": usage}
     bare = json.dumps(trailer)
     wrapped = _qwenwork_envelope(json.dumps({"id": "1", "object": "chat.completion.chunk", **trailer}))
-    empty_choices = {"id": "1", "object": "chat.completion.chunk", "choices": [], **trailer}
+    empty_choices = {"id": "1", "object": "chat.completion.chunk", "choices": [], **trailer,
+                     # Live QwenWork usage trailers also carry provider metadata.
+                     "raw_usage": {"data": usage}, "sub_usages": [], "metadata": {}, "agent": {}}
     rate_limit = _qwenwork_envelope(None, status=429)
     finish_only = {"choices": [{"finish_reason": "stop"}], "usage": stale_usage}
     unexpected_finish = {**finish_only, "unexpected": True}
@@ -779,6 +784,15 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         attempts = [[json.dumps({**json.loads(_qwenwork_envelope(content)), "usage": usage}),
                      head[1], done, metrics]]
         content = {**content, "usage": usage}
+    elif case == "provider-metadata-on-finish-usage":
+        finish = {**finish, "usage": usage,
+                  "raw_usage": {"data": usage}, "sub_usages": []}
+        attempts = [[head[0], _qwenwork_envelope(json.dumps(finish)), done, metrics]]
+    elif case == "provider-finish-without-delta":
+        finish = {"id": "1", "object": "chat.completion.chunk",
+                  "choices": [{"index": 0, "finish_reason": "stop"}],
+                  "usage": usage, "raw_usage": {"data": usage}}
+        attempts = [[head[0], _qwenwork_envelope(json.dumps(finish)), done, metrics]]
     elif case == "inner-usage-overrides-outer":
         inner_usage = {"completion_tokens": 17, "total_tokens": 49, "credit": 1.5}
         inner = {**finish, "usage": inner_usage}
@@ -827,6 +841,12 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         has_prior_usage = False
         attempts = [[head[0], bad]]
         expected_error = 429 if case.endswith("-429") else 502
+    elif case == "wrapped-raw-usage":
+        attempts = [head + [_qwenwork_envelope({"choices": [], "raw_usage": usage}), done, metrics]]
+    elif case == "nested-raw-usage":
+        attempts = [head + [_qwenwork_envelope({"raw_usage": {"data": usage}, "sub_usages": []}), done, metrics]]
+    elif case == "bare-raw-usage":
+        attempts = [head + [json.dumps({"raw_usage": usage}), done, metrics]]
     elif case == "wrapped-empty-choices":
         attempts = [head + [_qwenwork_envelope(json.dumps(empty_choices)), done, metrics]]
     elif case == "wrapped-missing-choices":
@@ -860,6 +880,7 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     elif case != "bare-before-done":
         unknown = '{"unexpected":true}'
         bad = {
+            "invalid-raw-usage": json.dumps({"choices": [], "raw_usage": {"total_tokens": True}}),
             "unknown-after-done": unknown,
             "unknown-after-literal-done": unknown,
             "unknown-after-finish": unknown,
@@ -956,12 +977,17 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
                     assert deferred[0]["usage"] == deferred_usage
             else:
                 assert frames[:2] == [content, finish]
-                if no_usage or tool_call or case in {"outer-usage-on-chunk", "inner-usage-overrides-outer"}:
+                if no_usage or tool_call or case in {"outer-usage-on-chunk", "inner-usage-overrides-outer",
+                                                       "provider-metadata-on-finish-usage", "provider-finish-without-delta"}:
                     assert len(frames) == 2
                 else:
                     assert len(frames) == 3
                     assert frames[2]["usage"] == usage
+                    if case in {"wrapped-raw-usage", "bare-raw-usage", "nested-raw-usage"}:
+                        assert "raw_usage" not in frames[2]
                     if case == "wrapped-empty-choices":
+                        assert frames[2]["raw_usage"] == {"data": usage}
+                    if case in {"wrapped-empty-choices", "wrapped-raw-usage"}:
                         assert frames[2]["choices"] == []
                     else:
                         assert "choices" not in frames[2]

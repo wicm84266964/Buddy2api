@@ -32,8 +32,8 @@ def _write_auth_doc(path, access, refresh, nickname, phone, domain="www.workbudd
         "auth": {
             "accessToken": access,
             "refreshToken": refresh,
-            "expiresAt": 1_800_000_000_000,
-            "refreshExpiresAt": 1_800_000_000_000,
+            "expiresAt": 4_000_000_000_000,
+            "refreshExpiresAt": 4_000_000_000_000,
             "domain": domain,
             "sessionState": "sess-1",
         },

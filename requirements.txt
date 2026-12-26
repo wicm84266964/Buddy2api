@@ -3,3 +3,5 @@ fastapi==0.141.1
 httpx==0.28.1
 uvicorn[standard]==0.52.0
 wasmtime==49.0.0
+plyvel-next==2.1.2; python_version >= "3.12" and python_version < "3.15"
+plyvel-ci==1.5.1; python_version < "3.12"
