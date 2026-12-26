@@ -4,9 +4,9 @@
 
 > 把本机已经登录的消费级 AI 客户端，接成 OpenAI 兼容接口，给 Codex、OpenCode、Cherry Studio、NextChat 等用。默认打开 Work Buddy / CodeBuddy、Qoder、千问办公（QwenWork）、TraeWork、讯飞 Loomy、商汤小浣熊；管理页下拉选其中一个。一次请求只走一个通道。QClaw 已停止运营，通道已下架，积分请改用 WorkBuddy。
 
-当前版本 **2.2.28**。默认通道含 WorkBuddy 国内/国际、Qoder 中国/国际、千问办公、TraeWork、Loomy、小浣熊。没有登录凭证的渠道不会出现在模型列表里。这个项目只供你本人持有的账号在本机使用。不要公开部署，也不要把登录凭据、API Key、数据库文件发给别人。
+当前版本 **2.2.29**。默认通道含 WorkBuddy 国内/国际、Qoder 中国/国际、千问办公、TraeWork、Loomy、小浣熊。没有登录凭证的渠道不会出现在模型列表里。这个项目只供你本人持有的账号在本机使用。不要公开部署，也不要把登录凭据、API Key、数据库文件发给别人。
 
-2.2.28 保留 Responses 的结构化图片内容；不支持图片的渠道使用占位符，Data URL/Base64 不会进入普通文本。自动签到仍在整点后 1–9 分钟随机执行，同一个 SQLite 数据库同一个本地日最多启动一次；占位后崩溃不会自动重试，手动签到和定时保活不变。TraeWork 记录缺少公钥时，会从同一个设备私钥导出公钥；这只覆盖该缺失字段场景，不代表解决所有线上 HTTP 400。自动签到原始实现感谢 [@NateScarlet 的 PR #161](https://github.com/wicm84266964/Buddy2api/pull/161)，SQLite 每日启动保护是后续持久化改动。
+2.2.29 细化 TraeWork 续期错误分类与路由：区分明确凭据失效和暂时故障，失败不写回凭据，未固定账号时优先健康活跃账号，明确请求错误不重试，流式首个有效输出后不拼接其他账号内容；该修复只用模拟上游验证，真实线上 HTTP 400 根因未经真实上游确认。WorkBuddy 明确的模型级限流只冷却同渠道、同账号、同一实际出站模型并遵守 Retry-After；账号级限流不缩小范围。QwenWork 修复用量尾帧与 `[DONE]` 后指标帧导致的 502 / `Malformed upstream stream`，并恢复供应方视觉模型的图片透传，感谢 [@ci-ke 的 PR #164](https://github.com/wicm84266964/Buddy2api/pull/164)。Qoder 图片请求错误不再误判为配额耗尽。Loomy 账号发现本次未修复，#163 中该部分仍开放。
 
 **仅限自己的账号。严禁使用接码平台、批量注册或任何批量方式薅羊毛。** 不要把网关公开给别人用，也不要代领或倒卖额度。
 
@@ -126,7 +126,7 @@ python server.py
 
 ### Docker
 
-官方镜像只发到 GitHub Container Registry，不发 Docker Hub。地址是 `ghcr.io/wicm84266964/buddy2api`，目前只有 `linux/amd64`。正式版发版成功后会推送同名标签，例如 `ghcr.io/wicm84266964/buddy2api:v2.2.28`，并移动 `latest`。预发布不移动 `latest`。请固定版本标签，不要默认追踪 `latest`。
+官方镜像只发到 GitHub Container Registry，不发 Docker Hub。地址是 `ghcr.io/wicm84266964/buddy2api`，目前只有 `linux/amd64`。正式版发版成功后会推送同名标签，例如 `ghcr.io/wicm84266964/buddy2api:v2.2.29`，并移动 `latest`。预发布不移动 `latest`。请固定版本标签，不要默认追踪 `latest`。
 
 第一次推送后，GitHub Packages 里的包可能是私有的。仓库所有者需要在包设置里把它改成公开，匿名 `docker pull` 才可用。这一步只做一次。
 
@@ -145,13 +145,13 @@ docker compose up -d
 不克隆源码时：
 
 ```powershell
-docker pull ghcr.io/wicm84266964/buddy2api:v2.2.28
+docker pull ghcr.io/wicm84266964/buddy2api:v2.2.29
 docker run -d --name buddy2api --restart unless-stopped `
   -p 127.0.0.1:8787:8787 `
   -v buddy2api-data:/app/data `
   -e CB_GATEWAY_ADMIN_TOKEN="cb-admin-请换成足够长的随机值" `
   -e CB_DOCKER=1 `
-  ghcr.io/wicm84266964/buddy2api:v2.2.28
+  ghcr.io/wicm84266964/buddy2api:v2.2.29
 ```
 
 ### 其他启动方式
