@@ -160,8 +160,10 @@ def account_rule(status: int, detail) -> tuple[str, int, dict, str] | None:
 
 def is_model_rate_limit(status: int, detail) -> bool:
     """Only the known WorkBuddy model-provider rejection narrows a 429."""
-    if status != 429:
-        return False
+    return status == 429 and has_model_rate_limit_signature(detail)
+
+
+def has_model_rate_limit_signature(detail) -> bool:
     code, text = _primary_code(detail)
     return code == 11140 and text.strip().rstrip(".").casefold() == (
         "the model provider is rate-limiting requests"

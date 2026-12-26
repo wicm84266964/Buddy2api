@@ -57,14 +57,16 @@ def upstream(monkeypatch):
 
     def handler(request):
         aid = int(request.headers["X-Synthetic-Account"])
-        model = json.loads(request.content)["model"]
+        model = json.loads(request.content).get("model")
         calls.append((aid, model))
-        if aid == 1 and model == HY and config["limited"]:
+        if aid == 1 and model == config.get("limited_model", HY) and config["limited"]:
             headers = {"Retry-After": config["retry_after"]}
             if config["wire"] == "sse":
                 reply = config["reply"]
                 detail = {**reply, "error": {"message": "Rate limited", **reply.get("error", {}), "status": 429}}
                 return httpx.Response(200, headers=headers, text=f"data: {json.dumps(detail)}\n\n")
+            if config["wire"] == "bare_sse":
+                return httpx.Response(200, headers=headers, text=f"data: {json.dumps(config['reply'])}\n\n")
             return httpx.Response(429, headers=headers, json=config["reply"])
         return httpx.Response(200, text=(
             'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
@@ -85,21 +87,26 @@ def upstream(monkeypatch):
             if any(event.get("choices") for event in events):
                 return 200, events
             event = events[0]
-            return event.get("error", {}).get("status", 429 if event.get("code") == 11140 else None), event
+            return event.get("error", {}).get("status"), event
         return (200, data) if kind == "json" else data
 
     return chat, rows, calls, delays, now, aliases, config
 
 
 @pytest.mark.parametrize("cross", ["0", "1"])
-@pytest.mark.parametrize("mode", ["json", "stream", "sse"])
-def test_model_limit_does_not_return_503_for_other_model(upstream, monkeypatch, cross, mode):
+@pytest.mark.parametrize("wire", ["http", "sse", "bare_sse"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_model_limit_does_not_return_503_for_other_model(upstream, monkeypatch, cross, wire, stream):
     monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", cross)
     chat, rows, calls, _, now, aliases, config = upstream
-    config["wire"] = "sse" if mode == "sse" else "http"
+    config["wire"] = wire
 
     async def scenario():
-        assert (await chat(HY, stream=mode != "json"))[0] == 429
+        status, detail = await chat(HY, stream=stream)
+        assert status == detail["error"]["status"] == 429
+        assert {key: detail[key] for key in LIMIT} == LIMIT
+        assert auth_manager.model_cooldowns("workbuddy", HY) == {1: 90.0}
+        assert auth_manager.model_cooldowns("workbuddy-i", HY) == {}
         assert (await chat(DS))[0] == 200, "HY 429 must not produce a cross-model 503 on the same account"
         assert calls == [(1, HY), (1, DS)]
         assert not auth_manager.account_is_cooling_down(1)
@@ -108,7 +115,9 @@ def test_model_limit_does_not_return_503_for_other_model(upstream, monkeypatch, 
         # normal 30s backoff elapsed, must not retry before Retry-After expires.
         aliases["workbuddy"]["new-alias"] = HY
         now[0] += 89
-        assert (await chat("new-alias"))[0] == 429
+        status, detail = await chat("new-alias", stream=stream)
+        assert (status, detail["error"]["code"]) == (429, "model_cooldown")
+        assert detail["error"]["message"].endswith("Retry in 1 seconds.")
         assert calls == [(1, HY), (1, DS)]
         rows.append({"id": 2, "provider": "workbuddy", "status": "active"})
         assert (await chat("new-alias"))[0] == 200
@@ -143,14 +152,16 @@ def test_custom_name_only_skips_the_limited_wire_model(upstream, monkeypatch):
     {"error": {"message": "Too many requests", "type": "rate_limit_error"}},
     {"code": 6004, "msg": "Account quota exhausted."},
 ])
-def test_ambiguous_or_account_429_keeps_account_cooldown(upstream, monkeypatch, reply):
+@pytest.mark.parametrize("wire", ["http", "sse"])
+def test_ambiguous_or_account_429_keeps_account_cooldown(upstream, monkeypatch, reply, wire):
     monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
     chat, _, calls, delays, _, _, config = upstream
-    config["reply"] = reply
+    config.update(reply=reply, wire=wire)
 
     async def scenario():
         status, detail = await chat(HY)
         assert status == 429 and detail
+        assert auth_manager.model_cooldowns("workbuddy", HY) == {}
         assert auth_manager.account_is_cooling_down(1)
         assert (await chat(DS))[0] == 503
         assert calls == [(1, HY)]
@@ -174,6 +185,63 @@ def test_upstream_model_cooldown_code_keeps_account_backoff(upstream, monkeypatc
         assert calls == [(1, HY)]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reply, embedded_status, legacy_status", [
+    ({**LIMIT, "status": 503}, None, 503),
+    ({**LIMIT, "status": 400}, None, 502),
+    ({**LIMIT, "error": {"status": "503"}}, 503, 503),
+    ({**LIMIT, "error": {"status": 400}}, 400, 502),
+    ({**LIMIT, "error": {"status": "unknown"}}, "unknown", 502),
+    ({**LIMIT, "msg": LIMIT["msg"] + " Please retry."}, None, 502),
+    ({**LIMIT, "code": 11141}, None, 502),
+    ({"code": 6004, "msg": "Account quota exhausted."}, None, 502),
+])
+def test_sse_does_not_guess_model_limit_status(upstream, monkeypatch, stream, reply, embedded_status, legacy_status):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    chat, _, calls, _, _, _, config = upstream
+    config.update(wire="bare_sse", reply=reply)
+
+    async def scenario():
+        status, detail = await chat(HY, stream=stream)
+        assert status == (embedded_status if stream else legacy_status)
+        for key in reply.keys() - {"error"}:
+            assert detail[key] == reply[key]
+        assert auth_manager.model_cooldowns("workbuddy", HY) == {}
+        assert auth_manager.account_is_cooling_down(1)
+        assert (await chat(DS))[0] == 503
+        assert calls == [(1, HY)]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("body", [{}, {"model": None}, {"model": ""}])
+@pytest.mark.parametrize("wire", ["http", "bare_sse"])
+def test_collector_without_wire_model_keeps_account_slot(upstream, monkeypatch, body, wire):
+    _, rows, calls, _, now, _, config = upstream
+    config.update(wire=wire, limited_model=body.get("model"))
+    slots = []
+    real_slot = rate_limiter.account_slot
+
+    @asynccontextmanager
+    async def observe_slot(account):
+        slots.append(account["id"])
+        async with real_slot(account):
+            yield
+
+    def unexpected_model_cooldown(*args):
+        pytest.fail(f"Unexpected model cooldown operation: {args!r}")
+
+    monkeypatch.setattr(rate_limiter, "account_slot", observe_slot)
+    monkeypatch.setattr(auth_manager, "model_cooldown_remaining", unexpected_model_cooldown)
+    monkeypatch.setattr(auth_manager, "mark_model_rate_limit", unexpected_model_cooldown)
+    result = asyncio.run(proxy._collect_stream(
+        "http://127.0.0.1", {"X-Synthetic-Account": "1"}, body, rows[0], None, HY, now[0],
+    ))
+    assert result == ("error", (429, LIMIT))
+    assert slots == [1]
+    assert calls == [(1, body.get("model"))]
 
 
 @pytest.mark.parametrize("header, seconds", [

@@ -561,6 +561,10 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
     "wrapped-unknown", "usage-with-unknown-key", "usage-with-null-choices", "usage-not-object",
     "usage-with-bool-count", "429-after-done", "retry-after-usage", "exhausted-after-usage",
     "retry-after-finish-with-usage",
+    "unexpected-finish-with-usage", "wrapped-unexpected-finish-with-usage", "finish-without-delta",
+    "unexpected-chunk-with-delta", "invalid-finish-type", "empty-envelope-with-usage",
+    "empty-envelope-with-usage-no-terminal", "empty-envelope-with-usage-429", "unexpected-finish-429",
+    "tool-delta-and-finish-with-usage",
 ])
 def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     from contextlib import asynccontextmanager
@@ -582,10 +586,41 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     wrapped = _qwenwork_envelope(json.dumps({"id": "1", "object": "chat.completion.chunk", **trailer}))
     empty_choices = {"id": "1", "object": "chat.completion.chunk", "choices": [], **trailer}
     rate_limit = _qwenwork_envelope(None, status=429)
+    finish_only = {"choices": [{"finish_reason": "stop"}], "usage": stale_usage}
+    unexpected_finish = {**finish_only, "unexpected": True}
+    empty_with_usage = {**json.loads(_qwenwork_envelope(None)), "usage": stale_usage}
     expected_error = None
     expected_accounts = [1]
+    prior_chunks = [content, finish]
+    has_prior_usage = True
     attempts = [head + [bare, done, metrics]]
-    if case == "wrapped-empty-choices":
+    if case == "empty-envelope-with-usage":
+        attempts = [[head[0], json.dumps(empty_with_usage), head[1], done, metrics]]
+    elif case == "tool-delta-and-finish-with-usage":
+        call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        content = {"choices": [{"delta": {"tool_calls": [{"index": 0, **call}]}}]}
+        finish = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": usage}
+        attempts = [[json.dumps(content), _qwenwork_envelope(finish), metrics]]
+    elif case in {
+        "unexpected-finish-with-usage", "wrapped-unexpected-finish-with-usage", "finish-without-delta",
+        "unexpected-chunk-with-delta", "invalid-finish-type",
+        "empty-envelope-with-usage-no-terminal", "empty-envelope-with-usage-429", "unexpected-finish-429",
+    }:
+        bad = {
+            "unexpected-finish-with-usage": json.dumps(unexpected_finish),
+            "wrapped-unexpected-finish-with-usage": _qwenwork_envelope(unexpected_finish),
+            "finish-without-delta": json.dumps(finish_only),
+            "unexpected-chunk-with-delta": json.dumps({**finish, "usage": stale_usage, "unexpected": True}),
+            "invalid-finish-type": json.dumps({"choices": [{"delta": {}, "finish_reason": True}], "usage": stale_usage}),
+            "empty-envelope-with-usage-no-terminal": json.dumps({**empty_with_usage, "choices": finish["choices"]}),
+            "empty-envelope-with-usage-429": json.dumps({**empty_with_usage, "statusCodeValue": 429}),
+            "unexpected-finish-429": json.dumps({**unexpected_finish, "statusCodeValue": 429}),
+        }[case]
+        prior_chunks = [content]
+        has_prior_usage = False
+        attempts = [[head[0], bad]]
+        expected_error = 429 if case.endswith("-429") else 502
+    elif case == "wrapped-empty-choices":
         attempts = [head + [_qwenwork_envelope(json.dumps(empty_choices)), done, metrics]]
     elif case == "wrapped-missing-choices":
         attempts = [head + [wrapped, done, metrics]]
@@ -613,6 +648,8 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
             expected_accounts = [1, 2]
         else:
             expected_error = 429
+            prior_chunks = []
+            has_prior_usage = False
     elif case != "bare-before-done":
         unknown = '{"unexpected":true}'
         bad = {
@@ -666,11 +703,10 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     output = asyncio.run(run())
     assert accounts == expected_accounts
     if expected_error:
-        prior_output = case != "exhausted-after-usage"
         assert succeeded == []
         assert failed == [(1, expected_error)]
         if stream:
-            assert output[:-1] == ([json.dumps(content), json.dumps(finish)] if prior_output else [])
+            assert output[:-1] == [json.dumps(item) for item in prior_chunks]
             detail = json.loads(output[-1])
         else:
             status, detail = output
@@ -678,7 +714,7 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         assert detail["error"]["status"] == expected_error
         assert detail["error"]["message"] == ("HTTP 429" if expected_error == 429 else "Malformed upstream stream")
         assert detail["error"]["type"] == ("rate_limit_error" if expected_error == 429 else "server_error")
-        expected_counts = (32, 17, 49, 1.5) if stream and prior_output else (0, 0, 0, None)
+        expected_counts = (32, 17, 49, 1.5) if stream and has_prior_usage else (0, 0, 0, None)
         assert len(logs) == 1
         assert logs[0]["finish_reason"] == "error"
         assert logs[0]["status_code"] == expected_error
@@ -686,20 +722,30 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         assert succeeded == [expected_accounts[-1]]
         retried = len(expected_accounts) > 1
         assert failed == ([(1, 429)] if retried else [])
+        no_usage = case == "empty-envelope-with-usage"
+        tool_call = case == "tool-delta-and-finish-with-usage"
+        finish_reason = finish["choices"][0]["finish_reason"]
         if stream:
             assert output[-1] == "[DONE]"
             frames = [json.loads(frame) for frame in output[:-1]]
             assert frames[:2] == [content, finish]
-            assert len(frames) == 3
-            assert frames[2]["usage"] == usage
-            if case == "wrapped-empty-choices":
-                assert frames[2]["choices"] == []
+            if no_usage or tool_call:
+                assert len(frames) == 2
             else:
-                assert "choices" not in frames[2]
+                assert len(frames) == 3
+                assert frames[2]["usage"] == usage
+                if case == "wrapped-empty-choices":
+                    assert frames[2]["choices"] == []
+                else:
+                    assert "choices" not in frames[2]
         else:
-            assert output["choices"][0]["message"]["content"] == "Hi!"
-            assert output["choices"][0]["finish_reason"] == "stop"
-            assert output["usage"] == usage
+            choice = output["choices"][0]
+            assert choice["message"]["content"] == ("" if tool_call else "Hi!")
+            if tool_call:
+                assert choice["message"]["tool_calls"] == [call]
+            assert choice["finish_reason"] == finish_reason
+            assert output["usage"] == ({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                                       if no_usage else usage)
         if not stream and retried:
             assert len(logs) == 2
             retry = logs[0]
@@ -709,9 +755,9 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         else:
             assert len(logs) == 1
         assert (logs[-1]["account_id"], logs[-1]["status_code"], logs[-1]["finish_reason"]) == (
-            expected_accounts[-1], 200, "stop",
+            expected_accounts[-1], 200, finish_reason,
         )
-        expected_counts = (32, 17, 49, 1.5)
+        expected_counts = (0, 0, 0, None) if no_usage else (32, 17, 49, 1.5)
     log = logs[-1]
     assert log["increment_usage"]
     assert (log["prompt_tokens"], log["completion_tokens"], log["total_tokens"], log["credit"]) == expected_counts

@@ -196,13 +196,13 @@ def _apply_account_rule(account_id: int, status: int, detail, body: dict | None 
     return action, client_status, client_detail, failure
 
 
-def _remember_model_limit(channel: str, account: dict, body: dict, status: int,
+def _remember_model_limit(channel: str, account: dict, model: str | None, status: int,
                           detail: dict, response: httpx.Response) -> dict:
-    if not workbuddy_outbound.is_model_rate_limit(status, detail):
+    if not model or not workbuddy_outbound.is_model_rate_limit(status, detail):
         return detail
     floor = workbuddy_outbound.retry_after_seconds(response.headers.get("Retry-After"))
     reset = workbuddy_outbound.quota_reset_seconds(detail) or 0.0
-    auth_manager.mark_model_rate_limit(channel, account["id"], body["model"], max(floor, reset))
+    auth_manager.mark_model_rate_limit(channel, account["id"], model, max(floor, reset))
     # SSE failover reads the status from the nested object. Preserve the
     # Tencent envelope (including code and message) as well.
     error = detail.get("error")
@@ -237,13 +237,14 @@ class _ModelCoolingDown(Exception):
 
 
 @asynccontextmanager
-async def _model_slot(channel: str, account: dict, model: str):
+async def _model_slot(channel: str, account: dict, model: str | None):
     async with rate_limiter.account_slot(account):
-        # A different request may observe a 429 while this one waits for the
-        # existing per-account slot. Recheck before sending anything upstream.
-        remaining = auth_manager.model_cooldown_remaining(channel, account["id"], model)
-        if remaining:
-            raise _ModelCoolingDown(remaining)
+        if model:
+            # A different request may observe a 429 while this one waits for the
+            # existing per-account slot. Recheck before sending anything upstream.
+            remaining = auth_manager.model_cooldown_remaining(channel, account["id"], model)
+            if remaining:
+                raise _ModelCoolingDown(remaining)
         yield
 
 
@@ -599,12 +600,17 @@ def _err_sse_event(raw: bytes, status: int, failure: str | None = None) -> bytes
 
 def _wire_status(obj):
     error = obj.get("error") if isinstance(obj, dict) else None
-    for node in (error, obj):
-        if isinstance(node, dict):
-            for key in ("status", "code"):
-                value = str(node.get(key))
-                if value in ("429", "503"):
-                    return int(value)
+    nodes = [node for node in (error, obj) if isinstance(node, dict)]
+    for node in nodes:
+        for key in ("status", "code"):
+            value = str(node.get(key))
+            if value in ("429", "503"):
+                return int(value)
+    # HTTP 200 can carry a bare WorkBuddy rejection. Only infer 429 from
+    # the known signature, and never override an explicit frame status.
+    if nodes and not any("status" in node for node in nodes):
+        if workbuddy_outbound.has_model_rate_limit_signature(obj):
+            return 429
     return 502
 
 
@@ -1465,7 +1471,7 @@ async def _stream_upstream(
                         raw_error = await response.aread()
                         failure, http_msg = _classify_http_status(response.status_code, raw_error)
                         parsed = _remember_model_limit(
-                            provider, account, body, response.status_code,
+                            provider, account, body["model"], response.status_code,
                             _safe_err(raw_error, response.status_code), response,
                         )
                         ruled = _apply_account_rule(account["id"], response.status_code, parsed, body)
@@ -1647,7 +1653,7 @@ async def _stream_upstream(
             last_failure = failure
             if workbuddy_outbound.is_model_rate_limit(wire_status, upstream_detail):
                 last_error_event = _remember_model_limit(
-                    provider, account, body, wire_status, upstream_detail, response,
+                    provider, account, body["model"], wire_status, upstream_detail, response,
                 )
             else:
                 auth_manager.mark_account_failure(account["id"], wire_status)
@@ -1771,13 +1777,16 @@ async def _collect_stream(
     usage: dict | None = None
     seen_done = False
     channel = account.get("provider") or "workbuddy"
+    wire_model = body.get("model")
+    if not isinstance(wire_model, str) or not wire_model.strip():
+        wire_model = None
 
     try:
-        async with _model_slot(channel, account, body["model"]), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=auth_manager.request_timeout(300)) as c:
+        async with _model_slot(channel, account, wire_model), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=auth_manager.request_timeout(300)) as c:
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     raw = await r.aread()
-                    detail = _remember_model_limit(channel, account, body, r.status_code,
+                    detail = _remember_model_limit(channel, account, wire_model, r.status_code,
                                                    _safe_err(raw, r.status_code), r)
                     return ("error", (r.status_code, detail))
 
@@ -1797,7 +1806,8 @@ async def _collect_stream(
                         continue
                     if _wire_error(chunk):
                         status = _wire_status(chunk)
-                        return ("error", (status, _remember_model_limit(channel, account, body, status, chunk, r)))
+                        detail = _remember_model_limit(channel, account, wire_model, status, chunk, r)
+                        return ("error", (status, detail))
                     model = chunk.get("model") or model
                     if chunk.get("usage"):
                         usage = chunk["usage"]

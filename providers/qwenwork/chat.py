@@ -493,11 +493,14 @@ def _is_stream_metadata(payload) -> bool:
 
 _ENVELOPE_KEYS = frozenset({"body", "headers", "statusCodeValue", "statusCode"})
 _CHUNK_KEYS = frozenset({"usage", "choices", "id", "object", "created", "model", "system_fingerprint", "service_tier"})
+_COMPLETION_OBJECTS = ("chat.completion.chunk", "chat.completion")
 _TOKEN_COUNT_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
 def _is_empty_envelope(item: dict) -> bool:
-    if not item.keys() <= _ENVELOPE_KEYS:
+    keys = item.keys()
+    # Allow outer usage only with an envelope marker; a bare usage frame is a trailer.
+    if not keys <= _ENVELOPE_KEYS | {"usage"} or ("usage" in item and not keys & _ENVELOPE_KEYS):
         return False
     body = item.get("body")
     return body is None or body == {} or body == [] or (
@@ -510,12 +513,31 @@ def _is_usage_only(item: dict) -> bool:
     usage = item.get("usage")
     if (not isinstance(usage, dict) or not item.keys() <= _CHUNK_KEYS
             or item.get("choices", []) != []
-            or item.get("object", "chat.completion.chunk") not in ("chat.completion.chunk", "chat.completion")):
+            or item.get("object", "chat.completion.chunk") not in _COMPLETION_OBJECTS):
         return False
     counts = [usage[key] for key in _TOKEN_COUNT_KEYS if key in usage]
     return all(type(value) is int and value >= 0 for value in counts) and (
         bool(counts) or credit_amount(usage) is not None
     )
+
+
+def _completion_choice(item: dict) -> dict | None:
+    """Validate the chunk shape before either chat path trusts finish or usage."""
+    if (not item.keys() <= _CHUNK_KEYS
+            or item.get("object", "chat.completion.chunk") not in _COMPLETION_OBJECTS):
+        return None
+    choices = item.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    choice = choices[0]
+    delta, message = choice.get("delta"), choice.get("message")
+    # A terminal delta may be empty, but a bare finish_reason is not a chunk.
+    if not isinstance(delta, dict) and not isinstance(message, dict):
+        return None
+    if any(value is not None and not isinstance(value, dict) for value in (delta, message)):
+        return None
+    finish = choice.get("finish_reason")
+    return choice if finish is None or isinstance(finish, str) else None
 
 
 def unwrap_sse_payload(raw: str, *, check_error: bool = True) -> list[str]:
@@ -723,10 +745,10 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
                                 choices = item.get("choices")
                                 if choices == [] and "usage" not in item and item.keys() <= _CHUNK_KEYS:
                                     continue
-                                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                                choice = _completion_choice(item)
+                                if choice is None:
                                     failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
                                     break
-                                choice = choices[0]
                                 saw_terminal = saw_terminal or bool(choice.get("finish_reason"))
                                 delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
                                 message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
@@ -867,15 +889,15 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                                 choices = item.get("choices")
                                 if choices == [] and "usage" not in item and item.keys() <= _CHUNK_KEYS:
                                     continue
-                                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                                choice = _completion_choice(item)
+                                if choice is None:
                                     failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
                                     break
                                 # Keep usage on ordinary completion chunks and their envelopes.
                                 for frame in (outer, item):
                                     if isinstance(frame.get("usage"), dict):
                                         usage.update(frame["usage"])
-                                choice = choices[0]
-                                inner_finish = str(choice.get("finish_reason") or "")
+                                inner_finish = choice.get("finish_reason") or ""
                                 if inner_finish:
                                     finish = inner_finish
                                     saw_terminal = True
