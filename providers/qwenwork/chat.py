@@ -487,7 +487,7 @@ def usage_from_payload(raw: str) -> tuple[dict, str]:
         return {}, ""
     if not isinstance(item, dict):
         return {}, ""
-    usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+    usage = _clean_usage(item.get("usage"))
     choices = item.get("choices") if isinstance(item.get("choices"), list) else []
     choice = choices[0] if choices and isinstance(choices[0], dict) else {}
     finish = str(choice.get("finish_reason") or "")
@@ -516,6 +516,8 @@ _ENVELOPE_KEYS = frozenset({"body", "headers", "statusCodeValue", "statusCode"})
 _CHUNK_KEYS = frozenset({"usage", "choices", "id", "object", "created", "model", "system_fingerprint", "service_tier"})
 _COMPLETION_OBJECTS = ("chat.completion.chunk", "chat.completion")
 _TOKEN_COUNT_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
+_CREDIT_KEYS = ("credit", "points_consumed")
+_USAGE_ANCHOR_KEYS = frozenset(_TOKEN_COUNT_KEYS + _CREDIT_KEYS)
 
 
 def _is_empty_envelope(item: dict) -> bool:
@@ -529,13 +531,49 @@ def _is_empty_envelope(item: dict) -> bool:
     )
 
 
+def _is_token_count(value) -> bool:
+    return type(value) is int and value >= 0
+
+
 def _has_valid_usage(usage) -> bool:
     if not isinstance(usage, dict):
         return False
     counts = [usage[key] for key in _TOKEN_COUNT_KEYS if key in usage]
-    return all(type(value) is int and value >= 0 for value in counts) and (
+    return all(_is_token_count(value) for value in counts) and (
         bool(counts) or credit_amount(usage) is not None
     )
+
+
+def _clean_usage(usage) -> dict:
+    if not isinstance(usage, dict):
+        return {}
+    return {
+        key: value for key, value in usage.items()
+        if (key not in _TOKEN_COUNT_KEYS or _is_token_count(value))
+        and (key not in _CREDIT_KEYS or credit_amount({key: value}) is not None)
+    }
+
+
+def _same_json(left, right) -> bool:
+    # Python equates bools with numbers, even inside nested dicts and lists.
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_json(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _with_usage(item: dict, text: str, usage: dict) -> tuple[dict, str]:
+    if ("usage" not in item and not usage) or _same_json(item.get("usage"), usage):
+        return item, text
+    item = dict(item)
+    if usage:
+        item["usage"] = usage
+    else:
+        item.pop("usage", None)
+    return item, json.dumps(item, ensure_ascii=False, separators=(",", ":"))
 
 
 def _is_usage_only(item: dict) -> bool:
@@ -640,6 +678,7 @@ async def _read_sse(response: httpx.Response, secrets: tuple[str, ...], *,
             if not isinstance(item, dict):
                 raise malformed()
             if _is_usage_only(item):
+                item, inner = _with_usage(item, inner, _clean_usage(item["usage"]))
                 yield _SSEChunk(item, inner, None)
                 continue
             if item.get("choices") == [] and "usage" not in item and item.keys() <= _CHUNK_KEYS:
@@ -649,19 +688,22 @@ async def _read_sse(response: httpx.Response, secrets: tuple[str, ...], *,
             # still arrive, but a later choice cannot use that earlier marker.
             if choice is None or saw_done:
                 raise malformed()
-            outer_usage = outer.get("usage")
-            if "body" in outer and isinstance(outer_usage, dict) and outer_usage:
-                inner_usage = item.get("usage")
-                usage = {**outer_usage, **(inner_usage if isinstance(inner_usage, dict) else {})}
-                if usage != inner_usage:
-                    item = {**item, "usage": usage}
-                    inner = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+            outer_usage = outer.get("usage") if "body" in outer else None
+            outer_usage = outer_usage if isinstance(outer_usage, dict) else {}
+            inner_usage = item.get("usage")
+            inner_usage = inner_usage if isinstance(inner_usage, dict) else {}
             delta = choice["delta"]
             has_output = bool(delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"))
             finish = choice.get("finish_reason")
-            if not (has_output or (finish and saw_output)) and not _has_valid_usage(item.get("usage")):
-                # Only validated usage from non-output chunks may be aggregated or replayed.
-                item.pop("usage", None)
+            usage = {}
+            # Keep the original recognition gate for suppressed choices. For
+            # accepted usage, clean both sources before the inner value can win.
+            forwards_choice = has_output or (finish and saw_output)
+            if forwards_choice or _has_valid_usage({**outer_usage, **inner_usage}):
+                usage = {**_clean_usage(outer_usage), **_clean_usage(inner_usage)}
+            # A direct chunk may explicitly report null usage; that is not a count.
+            if usage or not forwards_choice or item.get("usage") is not None:
+                item, inner = _with_usage(item, inner, usage)
             saw_output |= has_output
             saw_finish |= bool(finish)
             yield _SSEChunk(item, inner, choice, has_output)
@@ -682,8 +724,7 @@ def _aggregate(chunks: list[dict], model: str) -> dict:
         if not isinstance(item, dict):
             continue
         response_id = item.get("id") or response_id
-        if isinstance(item.get("usage"), dict):
-            usage.update(item["usage"])
+        usage.update(_clean_usage(item.get("usage")))
         choice = (item.get("choices") or [{}])[0]
         finish = choice.get("finish_reason") or finish
         delta = choice.get("delta") or {}
@@ -847,6 +888,17 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
     return last_error
 
 
+def _usage_frame(item: dict, text: str, usage: dict, anchor: tuple[str, object] | None) -> bytes | None:
+    if not usage:
+        return None
+    if not _has_valid_usage(usage) and anchor is not None:
+        # Consumers replace values per key; reusing a source anchor is not an increment.
+        key, value = anchor
+        usage = {**usage, key: value}
+    item, text = _with_usage(item, text, usage)
+    return f"data: {text}\n\n".encode("utf-8") if _is_usage_only(item) else None
+
+
 async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, model_name: str) -> AsyncGenerator[bytes, None]:
     tried: set[int] = set()
     unavailable = _unavailable_detail()
@@ -874,6 +926,7 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
         secrets = (str(account.get("access_token") or ""), str(account.get("refresh_token") or ""))
         usage: dict = {}
         usage_trailers: list[tuple[dict, str]] = []
+        anchor = None
         forwarded_usage: dict = {}
         # Each key belongs to its latest source frame. A pending key names a
         # trailer index, or None for usage from a suppressed choice chunk.
@@ -888,6 +941,9 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                             frame_usage = item.get("usage")
                             frame_usage = frame_usage if isinstance(frame_usage, dict) else {}
                             usage.update(frame_usage)
+                            # Keep a real value from the last frame with any valid anchor.
+                            anchor = next(((key, value) for key, value in frame_usage.items()
+                                           if key in _USAGE_ANCHOR_KEYS), anchor)
                             if choice is None:
                                 # Do not expose trailers from an attempt that may still fail.
                                 pending_usage.update(dict.fromkeys(frame_usage, len(usage_trailers)))
@@ -924,18 +980,17 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                 frame_usage = trailer["usage"]
                 remaining = {key: value for key, value in frame_usage.items()
                              if pending_usage.get(key) == index}
-                if not remaining:
-                    continue
-                if len(remaining) != len(frame_usage):
-                    inner = json.dumps({**trailer, "usage": remaining}, ensure_ascii=False, separators=(",", ":"))
-                yield f"data: {inner}\n\n".encode("utf-8")
+                frame = _usage_frame(trailer, inner, remaining, anchor)
+                if frame is not None:
+                    yield frame
             # Suppressed choices contribute only the difference from what was
-            # sent directly. This subset need not contain a count or credit.
+            # sent directly, plus an anchor if the subset cannot stand alone.
             missing = {key: value for key, value in usage.items()
                        if key in pending_usage and pending_usage[key] is None
-                       and (key not in forwarded_usage or forwarded_usage[key] != value)}
-            if missing:
-                yield f"data: {json.dumps({'choices': [], 'usage': missing})}\n\n".encode("utf-8")
+                       and (key not in forwarded_usage or not _same_json(forwarded_usage[key], value))}
+            frame = _usage_frame({"choices": []}, '{"choices":[]}', missing, anchor)
+            if frame is not None:
+                yield frame
             if output_started:
                 yield b"data: [DONE]\n\n"
             return

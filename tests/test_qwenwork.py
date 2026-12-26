@@ -683,7 +683,7 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
     "empty-envelopes", "metrics-at-eof", "usage-before-content", "unknown-after-done",
     "unknown-after-literal-done", "unknown-after-finish",
     "wrapped-unknown", "usage-with-unknown-key", "usage-with-null-choices", "usage-not-object",
-    "usage-with-bool-count", "429-after-done", "retry-after-usage", "exhausted-after-usage",
+    "usage-with-bool-count", "usage-with-mixed-invalid-count", "429-after-done", "retry-after-usage", "exhausted-after-usage",
     "retry-after-finish-with-usage",
     "unexpected-finish-with-usage", "wrapped-unexpected-finish-with-usage", "finish-without-delta",
     "unexpected-chunk-with-delta", "invalid-finish-type", "empty-envelope-with-usage",
@@ -739,7 +739,7 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         attempts = [[json.dumps(content), json.dumps(empty1), _qwenwork_envelope(empty2), done, metrics]]
         expected_frames = [content]
     elif case.endswith("empty-delta-cached-details"):
-        deferred_usage = {"prompt_tokens_details": {"cached_tokens": 7}}
+        deferred_usage = {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 7}}
         content = {**content, "usage": {"prompt_tokens": 10}}
         usage = {**content["usage"], **deferred_usage}
         attempts = [[json.dumps(content), json.dumps({**empty_delta, "usage": usage}), "[DONE]"]]
@@ -868,6 +868,9 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
             "usage-with-null-choices": _qwenwork_envelope(json.dumps({"choices": None, "usage": stale_usage})),
             "usage-not-object": json.dumps({"choices": [], "usage": [32, 17, 49]}),
             "usage-with-bool-count": json.dumps({"usage": {"prompt_tokens": True}}),
+            "usage-with-mixed-invalid-count": json.dumps({"choices": [], "usage": {
+                "prompt_tokens": True, "completion_tokens": 4, "credit": 0,
+            }}),
             "429-after-done": rate_limit,
         }[case]
         terminal = {"unknown-after-literal-done": ["[DONE]"], "unknown-after-finish": []}.get(case, [done])
@@ -991,12 +994,20 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     assert (log["prompt_tokens"], log["completion_tokens"], log["total_tokens"], log["credit"]) == expected_counts
 
 
-@pytest.mark.parametrize("case", ["reviewer", "late-trailer", "partial-trailer", "multiple", "failure"])
+@pytest.mark.parametrize("case", [
+    "reviewer", "late-trailer", "partial-trailer", "multiple", "failure",
+    "trimmed-trailer-details", "zero-credit", "nested-types",
+    "no-final-anchor-trailer", "no-final-anchor-empty-delta", "never-had-an-anchor",
+    "credit-anchor", "invalid-inner-metrics", "invalid-trailer-credits",
+])
 def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
     from contextlib import asynccontextmanager
 
     import httpx
     from providers.qwenwork import chat
+    from providers.usage import StreamUsage, credit_amount, token_counts
+
+    client_usage = StreamUsage()
 
     def counts(prompt, cached, **extra):
         return {"prompt_tokens": prompt, "prompt_tokens_details": {"cached_tokens": cached}, **extra}
@@ -1029,10 +1040,62 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
         expected_frames.extend((
             {**trailer, "usage": {"completion_tokens": 4}},
             {**late, "usage": {"total_tokens": 20, "credit": 3}},
-            # The last empty delta restores the directly sent count, so only
-            # its changed cache details need to be sent.
-            {"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 8}}},
+            # The changed details need a parser anchor, not a second charge.
+            {"choices": [], "usage": counts(12, 8)},
         ))
+    elif case == "trimmed-trailer-details":
+        trailer.update(id="trimmed")
+        last_content = {"choices": [{"delta": {"content": " again"}}], "usage": {"prompt_tokens": 12}}
+        source = [content, trailer, last_content, "[DONE]"]
+        expected = counts(12, 6)
+        expected_frames = [content, last_content, {**trailer, "usage": expected}]
+    elif case == "zero-credit":
+        content["usage"] = {"credit": False}
+        expected = {"credit": 0}
+        source = [content, {**empty, "usage": expected}, "[DONE]"]
+        expected_frames = [{"choices": content["choices"]}, {"choices": [], "usage": expected}]
+    elif case == "nested-types":
+        details = {"cached_tokens": 6, "samples": [0, {"value": 1}]}
+        content["usage"] = {"prompt_tokens": 12, "prompt_tokens_details": {
+            **details, "samples": [False, {"value": True}],
+        }, "other_details": [1]}
+        deferred = {"prompt_tokens_details": details, "credit": 0}
+        expected = {"prompt_tokens": 12, "other_details": [1.0], **deferred}
+        source = [content, {**empty, "usage": expected}, "[DONE]"]
+        expected_frames = [content, {"choices": [], "usage": deferred}]
+    elif case.startswith("no-final-anchor-"):
+        # An invalid later count cannot erase a real zero from either source.
+        buffered = trailer if case.endswith("trailer") else empty
+        buffered["usage"]["prompt_tokens"] = 0
+        last_content = {"choices": [{"delta": {"content": " again"}}]}
+        source = [content, buffered, {**last_content, "usage": {"prompt_tokens": False}}, "[DONE]"]
+        expected = buffered["usage"]
+        expected_frames = [content, last_content, {"choices": [], "usage": expected}]
+    elif case == "never-had-an-anchor":
+        expected = {"prompt_tokens_details": {"cached_tokens": 6}}
+        last_content = {"choices": [{"delta": {"content": " again"}}], "usage": None}
+        source = [{**content, "usage": {**expected, "prompt_tokens": False, "credit": None}},
+                  {**empty, "usage": {"prompt_tokens_details": {"cached_tokens": 99}}}, last_content, "[DONE]"]
+        expected_frames = [{**content, "usage": expected}, last_content]
+    elif case == "credit-anchor":
+        content["usage"] = {"points_consumed": "1.25"}
+        expected = {**content["usage"], "prompt_tokens_details": {"cached_tokens": 6}}
+        source = [content, {**empty, "usage": expected}, "[DONE]"]
+        expected_frames = [content, {"choices": [], "usage": expected}]
+    elif case == "invalid-inner-metrics":
+        expected = counts(0, 6, completion_tokens=4, total_tokens=4, credit="0.50", points_consumed=1.25)
+        inner = {**content, "usage": {
+            "prompt_tokens": False, "completion_tokens": "4", "total_tokens": 4.0,
+            "credit": "NaN", "points_consumed": [],
+        }}
+        source = [{**json.loads(_qwenwork_envelope(inner)), "usage": expected}, "[DONE]"]
+        expected_frames = [{**content, "usage": expected}]
+    elif case == "invalid-trailer-credits":
+        content["usage"] = {"credit": "0.50", "points_consumed": 1.25}
+        expected = {**content["usage"], **trailer["usage"]}
+        source = [content, "[DONE]", {**trailer, "usage": {**trailer["usage"],
+                                                        "credit": False, "points_consumed": -1}}]
+        expected_frames = [content, trailer]
     elif case == "failure":
         trailer["usage"]["credit"] = 99
         empty["usage"]["total_tokens"] = 99
@@ -1076,9 +1139,15 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
         else:
             assert kind == "json"
             assert result["usage"] == expected
+
         kind, result = await chat.chat_completions({"model": "deepseek-flash", "stream": True}, None)
         assert kind == "stream"
-        return [frame.decode().strip().removeprefix("data: ") async for frame in result]
+        frames = [frame async for frame in result]
+        if case != "failure":
+            response = httpx.Response(200, content=b"".join(frames))
+            async for chunk in chat._read_sse(response, (), streaming=True):
+                client_usage.observe(f"data: {chunk.text}")
+        return [frame.decode().strip().removeprefix("data: ") for frame in frames]
 
     output = asyncio.run(run())
     if case == "failure":
@@ -1092,16 +1161,30 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
         return
 
     assert logged_usage == [expected, expected]
-    assert [(row["stream"], row["status_code"], row["prompt_tokens"]) for row in records] == [
-        (0, 200, expected["prompt_tokens"]), (1, 200, expected["prompt_tokens"]),
-    ]
+    assert [(row["stream"], row["status_code"]) for row in records] == [(0, 200), (1, 200)]
+    for row in records:
+        assert row["increment_usage"]
+        assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == token_counts(expected)
+        assert row["credit"] == credit_amount(expected)
+    assert client_usage.counts == token_counts(expected)
+    assert credit_amount(client_usage.usage) == credit_amount(expected)
+    assert client_usage.usage == expected
+    if case == "nested-types":
+        samples = client_usage.usage["prompt_tokens_details"]["samples"]
+        assert type(samples[0]) is int and type(samples[1]["value"]) is int
     assert output[-1] == "[DONE]"
     frames = [json.loads(frame) for frame in output[:-1]]
-    accumulated = {}
-    for frame in frames:
-        accumulated.update(frame.get("usage", {}))
-    assert accumulated == expected
     assert frames == expected_frames
+    if case in {"trimmed-trailer-details", "credit-anchor"}:
+        # Compare actual consumer results with and without the repeated anchor.
+        before = StreamUsage()
+        for frame in output[:-2]:
+            before.observe(f"data: {frame}")
+        assert len(frames[-1]["usage"]) == 2
+        assert "prompt_tokens_details" not in before.usage
+        assert client_usage.counts == before.counts
+        assert credit_amount(client_usage.usage) == credit_amount(before.usage)
+        assert client_usage.usage["prompt_tokens_details"] == {"cached_tokens": 6}
 
 
 def test_static_models_include_live_and_legacy_ids():
