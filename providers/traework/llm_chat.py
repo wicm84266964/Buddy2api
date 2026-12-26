@@ -38,10 +38,23 @@ _SAMPLING = (
 
 
 class TraeWorkChatError(Exception):
-    def __init__(self, message: str, *, status_code: int = 502, retry_auth: bool = False):
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        category: str = "upstream",
+        retry_auth: bool = False,
+        request_error: bool = False,
+    ):
+        super().__init__(str(message)[:240])
         self.status_code = status_code
-        self.retry_auth = retry_auth
+        self.status = status_code
+        self.category = str(category)[:40] or "upstream"
+        self.retry_auth = bool(retry_auth)
+        # A bare HTTP 403 can trigger a refresh without confirming auth failure.
+        self.auth_rejected = status_code == 401
+        self.request_error = bool(request_error)
 
 
 def _text(value) -> str:
@@ -197,7 +210,12 @@ def _tools(value) -> list[dict]:
 def build_llm_body(payload: dict, model: str) -> dict:
     messages = prepare_messages(payload.get("messages") if isinstance(payload.get("messages"), list) else [])
     if not any(item.get("role") == "user" for item in messages):
-        raise TraeWorkChatError("messages must include a user turn", status_code=400)
+        raise TraeWorkChatError(
+            "messages must include a user turn",
+            status_code=400,
+            category="request_error",
+            request_error=True,
+        )
     body = {
         "messages": messages,
         "function": LLM_FUNCTION,
@@ -273,10 +291,26 @@ def _inbound_call(call: dict, index: int) -> dict:
     return item
 
 
+def _status_error(status: int, source: str, *, retry_auth: bool = False) -> TraeWorkChatError:
+    request_error = status in {400, 404, 413, 422}
+    if retry_auth:
+        category = "auth"
+    elif request_error:
+        category = "request_error"
+    elif status == 429:
+        category = "rate_limit"
+    else:
+        category = "upstream"
+    return TraeWorkChatError(
+        f"TraeWork upstream {source} {status} ({category})",
+        status_code=status, category=category, retry_auth=retry_auth, request_error=request_error,
+    )
+
+
 class SseAssembler:
     def __init__(self):
         self.event = ""
-        self.data = ""
+        self.data = []
 
     def feed(self, line: str) -> dict | None:
         line = line.rstrip("\r")
@@ -284,25 +318,42 @@ class SseAssembler:
             if line.startswith("event:"):
                 self.event = line[6:].strip()
             elif line.startswith("data:"):
-                self.data += line[5:]
+                self.data.append(line[5:].removeprefix(" "))
             return None
         if not self.event and not self.data:
             return None
-        event, data = self.event, self.data
+        frame = {"event": self.event or "message", "data": "\n".join(self.data)}
         self.event = ""
-        self.data = ""
-        return {"event": event or "message", "data": data}
+        self.data.clear()
+        return frame
 
 
 def parse_event(event: str, data: str) -> dict:
-    if not data.strip():
-        if event == "done":
-            return {"kind": "done", "finish_reason": "stop"}
-        return {"kind": "ignore"}
+    if data.strip() == "[DONE]" and event in {"message", "done"}:
+        return {"kind": "done", "finish_reason": "stop"}
     try:
         payload = json.loads(data)
     except json.JSONDecodeError:
-        return {"kind": "ignore"}
+        payload = None
+    if event == "error":
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if isinstance(code, str) and code.isascii() and code.isdigit() and len(code) <= 4:
+            code = int(code)
+        code = code if type(code) is int else None
+        if code in {1005, 4008, 9074}:
+            status = 429
+        elif code == 4001:
+            # Trae reports not found, not an authentication failure.
+            status = 404
+        else:
+            status = code if code is not None and 400 <= code <= 599 else 502
+        error = _status_error(status, "SSE", retry_auth=status == 401)
+        return {
+            "kind": "error", "message": str(error), "status_code": error.status_code,
+            "category": error.category, "retry_auth": error.retry_auth, "request_error": error.request_error,
+        }
+    if event == "done" and (isinstance(payload, dict) or not data.strip()):
+        return {"kind": "done", "finish_reason": str((payload or {}).get("finish_reason") or "stop")}
     if not isinstance(payload, dict):
         return {"kind": "ignore"}
     if event == "output":
@@ -319,21 +370,6 @@ def parse_event(event: str, data: str) -> dict:
         }
     if event == "token_usage":
         return {"kind": "usage", "usage": payload}
-    if event == "done":
-        return {"kind": "done", "finish_reason": str(payload.get("finish_reason") or "stop")}
-    if event == "error":
-        code = payload.get("code")
-        message = str(payload.get("message") or payload.get("msg") or "TraeWork upstream error")
-        status = 502
-        retry_auth = False
-        if code in {1005, 4008, 429, 9074}:
-            status = 429
-        elif code in {401, 4001}:
-            status = 401 if code == 401 else 404
-            retry_auth = code == 401
-        elif code == 413:
-            status = 413
-        return {"kind": "error", "message": f"{message} ({code})", "status_code": status, "retry_auth": retry_auth}
     return {"kind": "ignore"}
 
 
@@ -363,8 +399,8 @@ async def iter_llm_events(account: dict, payload: dict, model: str) -> AsyncIter
     async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT_NO_ENV, timeout=timeout, trust_env=False) as client:
         async with client.stream("POST", url, headers=llm_headers(account), json=body) as response:
             if response.status_code >= 400:
-                raw = (await response.aread()).decode("utf-8", errors="replace")[:240]
-                raise TraeWorkChatError(raw or f"HTTP {response.status_code}", status_code=response.status_code, retry_auth=response.status_code == 401)
+                status = response.status_code
+                raise _status_error(status, "HTTP", retry_auth=status in {401, 403})
             parser = SseAssembler()
             async for line in response.aiter_lines():
                 found = parser.feed(line)
@@ -372,7 +408,13 @@ async def iter_llm_events(account: dict, payload: dict, model: str) -> AsyncIter
                     continue
                 parsed = parse_event(found["event"], found["data"])
                 if parsed["kind"] == "error":
-                    raise TraeWorkChatError(parsed["message"], status_code=parsed["status_code"], retry_auth=parsed["retry_auth"])
+                    raise TraeWorkChatError(
+                        parsed["message"],
+                        status_code=parsed["status_code"],
+                        category=parsed.get("category", "upstream"),
+                        retry_auth=parsed.get("retry_auth", False),
+                        request_error=parsed.get("request_error", False),
+                    )
                 yield parsed
 
 

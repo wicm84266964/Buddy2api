@@ -293,13 +293,19 @@ def test_responses_style_close_at_done_keeps_successful_credit_log(monkeypatch, 
 def test_traework_close_at_done_retains_usage_log(monkeypatch):
     from providers.traework import chat
     logs = []
+    kinds = []
 
     async def pick(_tried):
         return {"id": 9, "name": "traework"}
 
     async def events(*args):
-        yield {"kind": "usage", "usage": {"credit": 0.25}}
-        yield {"kind": "done", "finish_reason": "stop"}
+        for event in (
+            {"kind": "usage", "usage": {"credit": 0.25}},
+            {"kind": "output", "text": "ok", "reasoning": "", "tool_calls": []},
+            {"kind": "done", "finish_reason": "stop"},
+        ):
+            kinds.append(event["kind"])
+            yield event
 
     monkeypatch.setattr(chat, "_pick", pick)
     monkeypatch.setattr(chat, "iter_llm_events", events)
@@ -316,6 +322,8 @@ def test_traework_close_at_done_retains_usage_log(monkeypatch):
             await stream.aclose()
 
     asyncio.run(run())
+    assert kinds == ["usage", "output", "done"]
     assert len(logs) == 1
     assert logs[0]["credit"] == 0.25
+    assert logs[0]["finish_reason"] == "stop"
     assert logs[0]["status_code"] == 200

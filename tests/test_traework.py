@@ -1,7 +1,9 @@
 import asyncio
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -485,6 +487,119 @@ def test_exchange_401_says_relogin(isolated_db, monkeypatch):
     assert saved["refresh_token"] == "old-refresh"
 
 
+@pytest.fixture
+def mock_trae_http(monkeypatch):
+    client_class = httpx.AsyncClient
+
+    def install(handler):
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client_class(transport=transport, **kwargs))
+
+    return install
+
+
+_SECRET_CODE = "eyJhbGciOiJIUzI1NiJ9.eyJzZWNyZXQiOiJzeW50aGV0aWMifQ.fake-signature"
+_SECRET_MESSAGE = "synthetic-secret device-id private-PEM nonce https://secret.invalid"
+
+
+def _exchange_payload(code, message=_SECRET_MESSAGE, nested=None):
+    return {"ResponseMetadata": {"Error": {
+        "Code": code, "Message": message, "Data": {"__Message": {"error": nested}},
+    }}}
+
+
+@pytest.mark.parametrize("status,body,category,code,reauth", [
+    pytest.param(400, _exchange_payload(_SECRET_CODE), "request_error", None, False, id="unknown-code"),
+    pytest.param(400, _SECRET_MESSAGE, "request_error", None, False, id="non-json"),
+    pytest.param(400, _exchange_payload("InvalidParameter", "{__Message.field}."),
+                 "invalid_parameter", "InvalidParameter", False, id="placeholder"),
+    pytest.param(400, _exchange_payload("InvalidParameter", "{__Message.field}.", _SECRET_MESSAGE),
+                 "invalid_parameter", "InvalidParameter", False, id="unknown-nested-message"),
+    pytest.param(400, _exchange_payload("InvalidParameter", "{__Message.field}.",
+                                       "refresh token and client not match"),
+                 "refresh_token_client_mismatch", "InvalidParameter", False, id="nested-client-mismatch"),
+    pytest.param(400, _exchange_payload(_SECRET_CODE, "Refresh token does not match the client."),
+                 "refresh_token_client_mismatch", None, False, id="text-client-mismatch"),
+    pytest.param(400, _exchange_payload("invalid_token"), "auth", "invalid_token", True, id="invalid-token"),
+    pytest.param(401, _SECRET_MESSAGE, "auth", None, True, id="bare-401"),
+    pytest.param(403, _SECRET_MESSAGE, "forbidden", None, False, id="bare-403"),
+    pytest.param(429, _exchange_payload("invalid_token"), "rate_limit", None, False, id="status-over-auth-429"),
+    pytest.param(503, _exchange_payload("InvalidParameter", nested="refresh token and client not match"),
+                 "upstream", None, False, id="status-over-mismatch-503"),
+])
+def test_exchange_failure_is_classified_without_persisting(
+    isolated_db, monkeypatch, tmp_path, mock_trae_http, status, body, category, code, reauth,
+):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from providers.traework import quota, token
+
+    private_pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode("ascii")
+    monkeypatch.setenv("CB_TRAEWORK_AUTH_DIR", str(tmp_path))
+    auth_path = _storage_file(tmp_path, {"token": "old-access", "refreshToken": "old-refresh", "userId": "tw"})
+    before = auth_path.read_bytes()
+    account_id = db.add_account({
+        "name": "tw", "uid": "tw", "provider": "traework",
+        "access_token": "old-access", "refresh_token": "old-refresh", "expires_at": 1,
+        "extra": {"host": "https://mock.invalid", "auth_path": str(auth_path), "private_key_pem": private_pem},
+    })
+    account = db.get_account(account_id)
+    calls = []
+    writes = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.url.path == token.EXCHANGE_PATH
+        assert json.loads(request.content)["RefreshToken"] == "old-refresh"
+        return httpx.Response(status, **({"json": body} if isinstance(body, dict) else {"text": body}))
+
+    mock_trae_http(respond)
+    monkeypatch.setattr(db, "update_account", lambda *args: writes.append("db"))
+    monkeypatch.setattr(token, "write_refreshed_session", lambda *args: writes.append("storage"))
+    with pytest.raises(token.TraeWorkAuthError) as caught:
+        asyncio.run(token.refresh_account(account))
+    error = caught.value
+    assert (error.status, error.category, error.code, error.reauth) == (status, category, code, reauth)
+    assert str(error).startswith(f"ExchangeToken failed: HTTP {status} ({category})")
+
+    row = asyncio.run(quota.fetch_checkin(account))
+    snapshot = asyncio.run(quota.fetch_quota(account))
+    assert not row["ok"] and row["status_code"] == status
+    assert not snapshot.ok and snapshot.message == row["message"]
+    for diagnostic in (str(error), row["message"]):
+        assert ("重新登录" in diagnostic) is reauth
+        for private in (_SECRET_CODE, _SECRET_MESSAGE, "{__Message.field}", "old-refresh", "old-access",
+                        "refresh token and client not match", "Refresh token does not match the client."):
+            assert private not in diagnostic
+    if not reauth:
+        assert row["message"] == str(error)
+    assert calls == [token.EXCHANGE_PATH] * 3
+    assert writes == []
+    assert db.get_account(account_id) == account
+    assert auth_path.read_bytes() == before
+    assert not auth_path.with_name("storage.json.buddy2api.bak").exists()
+
+
+@pytest.mark.parametrize("status,diagnostic", [
+    (400, "HTTP 400"), (403, "HTTP 403"), (429, "HTTP 429 (rate_limit)"), (503, "HTTP 503 (upstream)"),
+])
+def test_quota_wire_status_is_not_hidden_by_auth_looking_body(mock_trae_http, status, diagnostic):
+    from providers.traework import quota
+
+    def respond(request):
+        assert request.url.path == quota.USAGE_PATH
+        return httpx.Response(status, json={"code": 1001 if status >= 429 else _SECRET_CODE,
+                                           "message": "authenticate you: " + _SECRET_MESSAGE})
+
+    mock_trae_http(respond)
+    snapshot = asyncio.run(quota.fetch_quota({"id": 1, "expires_at": 9_999_999_999_999}))
+    assert not snapshot.ok
+    assert snapshot.message == diagnostic
+
+
 def test_auth_failure_after_refresh_says_login_expired(monkeypatch):
     from providers.traework import quota
 
@@ -505,7 +620,7 @@ def test_auth_failure_after_refresh_says_login_expired(monkeypatch):
             )
 
     async def refresh(account):
-        raise quota.TraeWorkAuthError("ExchangeToken failed: HTTP 401")
+        raise quota.TraeWorkAuthError("ExchangeToken failed: HTTP 401", status=401, reauth=True)
 
     monkeypatch.setattr(quota.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(quota, "refresh_account", refresh)
@@ -520,7 +635,7 @@ def test_auth_failure_after_refresh_says_login_expired(monkeypatch):
         )
     )
     assert row["ok"] is False
-    assert row["status_code"] == 200
+    assert row["status_code"] == 401
     assert "重新登录" in row["message"]
     assert "authenticate you" not in row["message"]
 
@@ -904,3 +1019,651 @@ def test_refresh_preserves_existing_device_public_key(isolated_db, monkeypatch):
     monkeypatch.setattr(token.httpx, "AsyncClient", FakeClient)
     fresh = asyncio.run(token.refresh_account(db.get_account(account_id)))
     assert fresh["access_token"] == "new-access"
+
+
+def test_llm_deterministic_400_is_request_error_not_auth_retry():
+    from providers.traework.llm_chat import TraeWorkChatError, build_llm_body
+
+    with pytest.raises(TraeWorkChatError) as caught:
+        build_llm_body({"messages": [{"role": "system", "content": "no user"}]}, "glm-5.3")
+    error = caught.value
+    assert error.status_code == 400
+    assert error.category == "request_error"
+    assert error.request_error is True
+    assert error.retry_auth is False
+
+
+class _MockTraeStream(httpx.AsyncByteStream):
+    def __init__(self, data, error=None):
+        self.data = data
+        self.error = error
+        self.closes = 0
+
+    async def __aiter__(self):
+        # Exercise actual SSE framing across transport chunks, including UTF-8.
+        for i in range(0, len(self.data), 7):
+            yield self.data[i:i + 7]
+        if self.error:
+            raise self.error
+
+    async def aclose(self):
+        self.closes += 1
+
+
+def _trae_frame(name, payload):
+    return f"event: {name}\r\ndata: {json.dumps(payload, ensure_ascii=False)}\r\n\r\n".encode()
+
+
+_TRAE_USAGE = {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}
+_TRAE_PRELUDE = (
+    b": heartbeat\r\n\r\n" + _trae_frame("token_usage", _TRAE_USAGE)
+    + _trae_frame("output", {"response": "", "tool_calls": [{}]})
+)
+_TRAE_OUTPUT = 'event: output\r\ndata: {\r\ndata: "response": "partial-流"}\r\n\r\n'.encode()
+_TRAE_DONE = _trae_frame("done", {"finish_reason": "stop"})
+_TRAE_MODEL = "traework/qwen-3.7-plus"
+
+
+@pytest.fixture
+def trae_stream_route(isolated_db, traework_enabled, monkeypatch, mock_trae_http):
+    from providers.traework import chat, llm_chat
+
+    first, second = [db.add_account({
+        "name": name, "uid": name, "provider": "traework", "access_token": name,
+        "priority": priority, "expires_at": 9_999_999_999_999,
+    }) for name, priority in [("first", 1), ("second", 0)]]
+    marks, logs, calls = [], [], []
+    monkeypatch.setattr(chat.auth_manager, "account_is_cooling_down", lambda aid: False)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", lambda aid: marks.append((aid, 200)))
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda aid, status: marks.append((aid, status)))
+    monkeypatch.setattr(chat, "_log", lambda *args: logs.append(args))
+
+    def install(first_stream, cross=False):
+        monkeypatch.setattr(router, "_cross_channel_failover_enabled", lambda: cross)
+        second_stream = _MockTraeStream(_trae_frame("output", {"response": "from-second"}) + _TRAE_DONE)
+
+        def respond(request):
+            assert request.url.path == llm_chat.LLM_CHAT_PATH
+            token = request.headers["x-ide-token"]
+            calls.append(token)
+            assert token in {"first", "second"}
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                  stream=first_stream if token == "first" else second_stream)
+
+        mock_trae_http(respond)
+        return first, second, marks, logs, calls, second_stream
+
+    return install
+
+
+async def _dispatch_trae(responses=False):
+    info = {"id": 1, "name": "test", "default_channel": "traework"}
+    payload = {"model": _TRAE_MODEL, "stream": True}
+    if responses:
+        return await router.responses_after_name(_TRAE_MODEL, {**payload, "input": "hi"}, info)
+    return await router.chat_after_name(
+        _TRAE_MODEL, {**payload, "messages": [{"role": "user", "content": "hi"}]}, info,
+    )
+
+
+def _trae_stream_result(responses=False):
+    async def collect():
+        kind, stream = await _dispatch_trae(responses)
+        assert kind == "stream", (kind, stream)
+        return [chunk.decode() if isinstance(chunk, bytes) else chunk async for chunk in stream]
+
+    raw = "".join(asyncio.run(collect()))
+    frames = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+    return raw, frames
+
+
+@pytest.fixture
+def single_trae_chat(isolated_db, monkeypatch, mock_trae_http):
+    from providers.traework import chat, llm_chat
+
+    account_id = db.add_account({
+        "name": "tw", "uid": "tw", "provider": "traework", "access_token": "synthetic",
+        "expires_at": 9_999_999_999_999,
+    })
+    marks, logs = [], []
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", lambda aid: marks.append((aid, 200)))
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda aid, status: marks.append((aid, status)))
+    monkeypatch.setattr(db, "record_request", logs.append)
+
+    def run(body, *, stream=False):
+        upstream = _MockTraeStream(body)
+        requests = []
+
+        def respond(request):
+            requests.append(request.url.path)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=upstream)
+
+        mock_trae_http(respond)
+
+        async def request():
+            kind, result = await chat.chat_completions({
+                "model": "auto", "stream": stream, "messages": [{"role": "user", "content": "hi"}],
+            }, None)
+            if kind == "stream":
+                result = b"".join([chunk async for chunk in result])
+            return kind, result
+
+        kind, result = asyncio.run(request())
+        assert requests == [llm_chat.LLM_CHAT_PATH] and upstream.closes == 1
+        return kind, result, marks, logs, account_id
+
+    return run
+
+
+@pytest.mark.parametrize("stream,after_output,status", [
+    pytest.param(False, False, 403, id="json-pre-output-403"),
+    pytest.param(False, True, 403, id="json-buffered-output-403"),
+    pytest.param(True, False, 403, id="sse-pre-output-403"),
+    pytest.param(True, True, 403, id="sse-post-output-403"),
+    pytest.param(True, True, 401, id="sse-post-output-401"),
+])
+def test_trae_sse_error_account_state(isolated_db, mock_trae_http, stream, after_output, status):
+    from providers.traework import chat, llm_chat
+
+    aid = db.add_account({
+        "name": "tw", "uid": "tw", "provider": "traework", "priority": 1,
+        "access_token": "synthetic", "refresh_token": "synthetic-refresh", "expires_at": 9_999_999_999_999,
+    })
+    before = db.get_account(aid)
+    committed = stream and after_output
+    if committed:
+        # An eligible sibling must not be used after business output is visible.
+        sibling = db.add_account({
+            "name": "other", "uid": "other", "provider": "traework", "access_token": "other",
+        })
+    body = (_TRAE_OUTPUT if after_output else b"") + _trae_frame("error", {"code": status, "message": _SECRET_MESSAGE})
+    upstream = _MockTraeStream(_TRAE_PRELUDE + body)
+    calls = []
+
+    def respond(request):
+        calls.append((request.url.path, request.headers["x-ide-token"]))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=upstream)
+
+    mock_trae_http(respond)
+
+    async def run():
+        kind, result = await chat.chat_completions({
+            "model": "auto", "stream": stream, "messages": [{"role": "user", "content": "hi"}],
+        }, None)
+        if committed:
+            assert kind == "stream"
+            output, failed, done = [chunk async for chunk in result]
+            assert json.loads(output[6:])["choices"][0] == {
+                "index": 0, "delta": {"content": "partial-流"}, "finish_reason": None,
+            }
+            assert done == b"data: [DONE]\n\n"
+            return json.loads(failed[6:])["error"]
+        assert kind == "error" and result[0] == status
+        return result[1]["error"]
+
+    error = asyncio.run(run())
+    assert calls == [(llm_chat.LLM_CHAT_PATH, "synthetic")] and upstream.closes == 1
+    error_type = "authentication_error" if status == 401 else "server_error"
+    diagnostic = f"TraeWork upstream SSE {status} ({'auth' if status == 401 else 'upstream'})"
+    expected = {"message": diagnostic, "type": error_type}
+    if committed:
+        expected.update(status=status, code=error_type if status == 401 else "upstream_stream_error")
+        assert db.get_account(sibling)["total_requests"] == 0
+    assert error == expected
+    assert chat.auth_manager.account_is_cooling_down(aid)
+    assert chat.auth_manager._failure_state(aid)[0] == 1
+    with db.connection() as conn:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT account_id, status_code, finish_reason, error_msg, total_tokens FROM logs"
+        )] == [(aid, status, "error", diagnostic, _TRAE_USAGE["total_tokens"] if committed else 0)]
+    saved = db.get_account(aid)
+    assert saved["total_requests"] == before["total_requests"] + 1
+    assert saved["status"] == ("expired" if status == 401 else "active")
+    for field in ("access_token", "refresh_token", "expires_at", "refresh_expires_at", "extra"):
+        assert saved[field] == before[field]
+
+
+@pytest.mark.parametrize("body,status", [
+    pytest.param(b"", 503, id="empty-eof"),
+    pytest.param(_trae_frame("done", {}), 503, id="done-only"),
+    pytest.param(_TRAE_PRELUDE + _TRAE_DONE, 503, id="usage-and-empty-placeholder"),
+    pytest.param(_TRAE_OUTPUT, 502, id="partial-eof"),
+    pytest.param(_TRAE_OUTPUT + b"event: done\r\ndata: {\r\n\r\n", 502, id="malformed-terminal"),
+])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_trae_chat_requires_output_and_terminal(single_trae_chat, body, status, stream):
+    kind, result, marks, logs, aid = single_trae_chat(body, stream=stream)
+    if stream and status == 502:
+        assert kind == "stream" and result.endswith(b"data: [DONE]\n\n")
+        output, failed = [json.loads(line[6:]) for line in result.splitlines() if line.startswith(b"data: {")]
+        assert output["choices"][0]["delta"]["content"].startswith("partial-")
+        assert output["choices"][0]["finish_reason"] is None
+        assert set(failed) == {"error"} and failed["error"]["status"] == status
+    else:
+        assert kind == "error" and result[0] == status
+        failed = result[1]
+    assert failed["error"]["type"] == "server_error"
+    assert marks == [(aid, status)]
+    assert [(row["finish_reason"], row["status_code"]) for row in logs] == [("error", status)]
+
+
+def test_trae_json_early_done_does_not_complete_later_output(single_trae_chat):
+    kind, result, marks, logs, aid = single_trae_chat(_TRAE_DONE + _TRAE_OUTPUT)
+    assert kind == "error" and result[0] == 502
+    assert result[1]["error"]["type"] == "server_error"
+    assert marks == [(aid, 502)] and logs[0]["finish_reason"] == "error"
+
+
+@pytest.mark.parametrize("terminal,finish", [
+    pytest.param(_trae_frame("done", {"finish_reason": "length"}), "length", id="explicit-reason"),
+    pytest.param(_trae_frame("done", {}), "stop", id="empty-object"),
+    pytest.param(b"event: done\n\n", "stop", id="event-only"),
+    pytest.param(b"data: [DONE]\n\n", "stop", id="sentinel"),
+    pytest.param(b"event: done\ndata: [DONE]\n\n", "stop", id="named-sentinel"),
+])
+def test_trae_json_keeps_existing_terminal_shapes(single_trae_chat, terminal, finish):
+    body = _trae_frame("output", {"response": "hello", "reasoning_content": "think"}) + terminal
+    # The JSON collector has always retained usage sent after the terminal.
+    kind, result, marks, logs, aid = single_trae_chat(body + _trae_frame("token_usage", _TRAE_USAGE))
+    assert kind == "json" and result["usage"] == _TRAE_USAGE
+    choice = result["choices"][0]
+    assert choice["message"]["content"] == "hello" and choice["message"]["reasoning_content"] == "think"
+    assert choice["finish_reason"] == finish
+    assert marks == [(aid, 200)] and [(row["finish_reason"], row["status_code"]) for row in logs] == [(finish, 200)]
+
+
+def test_trae_json_keeps_tool_only_output(single_trae_chat):
+    first = _trae_frame("output", {"tool_calls": [{
+        "index": 0, "id": "call-1", "function_call": {"name": "lookup", "arguments": '{"key":'},
+    }]})
+    second = _trae_frame("output", {"tool_calls": [{
+        "index": 0, "function_call": {"arguments": '"value"}'},
+    }]})
+    kind, result, marks, _, aid = single_trae_chat(first + second + _TRAE_DONE)
+    assert kind == "json"
+    choice = result["choices"][0]
+    assert choice["message"]["tool_calls"] == [{
+        "id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": '{"key":"value"}'},
+    }]
+    assert choice["finish_reason"] == "tool_calls" and marks == [(aid, 200)]
+
+
+@pytest.mark.parametrize("code,status", [(400, 400), (413, 413), (422, 422), (4001, 404)])
+@pytest.mark.parametrize("cross", [False, True])
+def test_trae_prelude_deterministic_error_does_not_switch(trae_stream_route, cross, code, status):
+    stream = _MockTraeStream(_TRAE_PRELUDE + _trae_frame("error", {"code": code, "message": _SECRET_MESSAGE}))
+    first, _, marks, _, calls, other = trae_stream_route(stream, cross)
+    kind, (actual, detail) = asyncio.run(_dispatch_trae())
+    assert kind == "error" and actual == status
+    assert _SECRET_MESSAGE not in str(detail)
+    assert calls == ["first"]
+    assert detail["error"]["type"] == "invalid_request_error"
+    assert marks == []
+    assert stream.closes == 1 and other.closes == 0
+
+
+@pytest.mark.parametrize("cross", [False, True])
+@pytest.mark.parametrize("tail,expected_status", [
+    (_TRAE_DONE, 503), (b"", 503), (_trae_frame("error", {"code": 503, "msg": _SECRET_MESSAGE}), 503),
+    (_trae_frame("error", {"code": 429, "message": _SECRET_MESSAGE}), 429),
+])
+def test_trae_prelude_empty_or_transient_can_switch(trae_stream_route, cross, tail, expected_status):
+    stream = _MockTraeStream(_TRAE_PRELUDE + tail)
+    first, second, marks, _, calls, other = trae_stream_route(stream, cross)
+    raw, frames = _trae_stream_result()
+    assert "from-second" in raw and _SECRET_MESSAGE not in raw
+    assert "usage" not in frames[-1]  # Failed account's prelude is not attributed to the next account.
+    assert calls == ["first", "second"]
+    assert marks == [(first, expected_status), (second, 200)]
+    assert stream.closes == other.closes == 1
+
+
+@pytest.mark.parametrize("output,field", [
+    (_TRAE_OUTPUT, "content"), (_trae_frame("output", {"reasoning_content": "think"}), "reasoning_content"),
+    (_trae_frame("output", {"tool_calls": [{"id": "call-1", "function_call": {"name": "lookup"}}]}), "tool_calls"),
+])
+def test_trae_keeps_prelude_usage_on_success(trae_stream_route, output, field):
+    stream = _MockTraeStream(_TRAE_PRELUDE + output + _TRAE_DONE)
+    first, _, marks, _, calls, _ = trae_stream_route(stream)
+    raw, frames = _trae_stream_result()
+    assert frames[0]["choices"][0]["delta"][field]
+    assert frames[-1]["usage"] == _TRAE_USAGE
+    assert frames[-1]["choices"][0]["finish_reason"] == ("tool_calls" if field == "tool_calls" else "stop")
+    assert raw.endswith("data: [DONE]\n\n")
+    assert calls == ["first"] and marks == [(first, 200)] and stream.closes == 1
+
+
+@pytest.mark.parametrize("tail,exception,expected_status,error_code", [
+    (_trae_frame("error", {"code": 503, "message": _SECRET_MESSAGE}), None, 503, "upstream_stream_error"),
+    (b"", httpx.ReadError, 503, "upstream_stream_error"),
+    (b"", httpx.ReadTimeout, 504, "upstream_stream_error"),
+    (b"", TimeoutError, 504, "upstream_stream_error"),
+    (_trae_frame("error", {"code": 429, "message": _SECRET_MESSAGE}), None, 429, "rate_limit_error"),
+    (_trae_frame("error", {"code": 422, "message": _SECRET_MESSAGE}), None, 422, "invalid_request_error"),
+    (b"", None, 502, "upstream_stream_error"),
+])
+@pytest.mark.parametrize("responses", [False, True])
+def test_trae_post_commit_failure_does_not_splice_or_succeed(
+    trae_stream_route, responses, tail, exception, expected_status, error_code,
+):
+    stream = _MockTraeStream(_TRAE_PRELUDE + _TRAE_OUTPUT + tail, exception(_SECRET_MESSAGE) if exception else None)
+    first, _, marks, logs, calls, other = trae_stream_route(stream, cross=True)
+    raw, frames = _trae_stream_result(responses)
+    assert "from-second" not in raw and _SECRET_MESSAGE not in raw
+    if responses:
+        assert [frame["delta"] for frame in frames if frame["type"] == "response.output_text.delta"] == ["partial-流"]
+        assert not any(frame["type"] == "response.completed" for frame in frames)
+        assert frames[-1]["type"] == "response.failed"
+        # The Responses bridge normalizes Chat error codes to its supported vocabulary.
+        assert frames[-1]["response"]["error"]["code"] == "server_error"
+        assert frames[-1]["response"]["status"] == "failed"
+    else:
+        assert frames[0]["choices"][0]["delta"]["content"] == "partial-流"
+        assert frames[0]["choices"][0]["finish_reason"] is None
+        assert len(frames) == 2 and set(frames[-1]) == {"error"}
+        error = frames[-1]["error"]
+        assert set(error) == {"code", "type", "message", "status"}
+        assert error["status"] == expected_status and type(error["status"]) is int
+        assert error["code"] == error_code
+        assert raw.endswith("data: [DONE]\n\n")
+    assert calls == ["first"]
+    assert marks == ([] if expected_status == 422 else [(first, expected_status)])
+    assert logs[-1][4:6] == ("error", expected_status) and logs[-1][-1] == _TRAE_USAGE
+    assert stream.closes == 1 and other.closes == 0
+
+
+def test_trae_closes_primed_stream_without_iteration(trae_stream_route):
+    from providers.traework import chat
+
+    stream = _MockTraeStream(_TRAE_PRELUDE + _TRAE_OUTPUT + _TRAE_DONE)
+    _, _, marks, _, calls, _ = trae_stream_route(stream)
+
+    async def close():
+        kind, opened = await chat.chat_completions(
+            {"model": "qwen-3.7-plus", "messages": [{"role": "user", "content": "hi"}], "stream": True}, None,
+        )
+        assert kind == "stream" and stream.closes == 0
+        await opened.aclose()
+        await opened.aclose()
+
+    asyncio.run(close())
+    assert calls == ["first"] and stream.closes == 1 and marks == []
+
+
+@pytest.mark.parametrize("expires_at", [1, 9_999_999_999_999], ids=["stale-token", "fresh-token"])
+def test_trae_pinned_pick_respects_existing_cooldown(isolated_db, monkeypatch, mock_trae_http, expires_at):
+    from providers.traework import chat
+
+    def unexpected_request(request):
+        pytest.fail(f"Cooling pinned hop must not make a request: {request.url.path}")
+
+    mock_trae_http(unexpected_request)
+    pinned_id = db.add_account({
+        "name": "pinned", "uid": "pinned", "provider": "traework", "expires_at": expires_at,
+    })
+    db.add_account({"name": "sibling", "uid": "sibling", "provider": "traework"})
+    monkeypatch.setattr(chat.auth_manager, "_now", lambda: 100.0)
+    chat.auth_manager.mark_account_failure(pinned_id, 429)
+    with chat.auth_manager.pinned_account(db.get_account(pinned_id)):
+        assert asyncio.run(chat._pick(set())) is None
+    assert chat.auth_manager._failure_state(pinned_id) == (1, 130.0, 100.0)
+
+
+def test_trae_pinned_refresh_failure_stays_on_pinned_account(monkeypatch):
+    from providers.traework import chat
+    from providers.traework.token import TraeWorkAuthError
+
+    pinned = {"id": 17, "provider": "traework", "status": "expired", "expires_at": 1}
+    sibling = {"id": 18, "provider": "traework", "status": "expired"}
+    refresh_calls = []
+
+    monkeypatch.setattr(chat.auth_manager, "pinned_for", lambda provider: pinned)
+    monkeypatch.setattr(chat.db, "get_account", lambda account_id: pinned if account_id == 17 else sibling)
+
+    async def refresh(account):
+        refresh_calls.append(account["id"])
+        raise TraeWorkAuthError("ExchangeToken failed: HTTP 429 (rate_limit)", status=429, category="rate_limit")
+
+    monkeypatch.setattr(chat, "refresh_account", refresh)
+
+    with pytest.raises(TraeWorkAuthError) as caught:
+        asyncio.run(chat._pick(set()))
+    error = caught.value
+    assert error.status_code == 429
+    assert error.code == "account_unavailable"
+    assert error.category == "account_unavailable"
+    assert refresh_calls == [17]
+    assert "payload" not in str(error)
+
+
+def test_trae_auth_rejection_retries_refreshed_same_account(monkeypatch):
+    from providers.traework import chat
+    from providers.traework.llm_chat import TraeWorkChatError
+
+    account = {"id": 21, "provider": "traework", "access_token": "stale"}
+    fresh = {**account, "access_token": "fresh"}
+    picks = []
+    marks = []
+    refreshes = []
+    collects = []
+
+    async def pick(tried):
+        picks.append(set(tried))
+        return account
+
+    async def refresh(row):
+        refreshes.append(row["access_token"])
+        return fresh
+
+    async def collect(row, payload, model):
+        collects.append(row["access_token"])
+        if len(collects) == 1:
+            raise TraeWorkChatError("authentication failed", status_code=401, category="auth", retry_auth=True)
+        return {"text": "ok", "reasoning": "", "tool_calls": [], "usage": None, "finish": "stop"}
+
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "refresh_account", refresh)
+    monkeypatch.setattr(chat, "_collect_llm", collect)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda *args, **kwargs: 2)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda aid, status: marks.append((aid, status)))
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", lambda aid: marks.append((aid, 200)))
+    monkeypatch.setattr(chat, "_log", lambda *args: None)
+
+    kind, body = asyncio.run(chat.chat_completions({"model": "auto", "messages": [{"role": "user", "content": "hi"}]}, None))
+    assert kind == "json"
+    assert body["choices"][0]["message"]["content"] == "ok"
+    assert picks == [set()]
+    assert refreshes == ["stale"]
+    assert collects == ["stale", "fresh"]
+    assert marks == [(21, 200)]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize("phase,pinned", [
+    pytest.param("preemptive", False, id="preemptive"),
+    pytest.param("preemptive-expired-row", False, id="preemptive-expired-row"),
+    pytest.param("preemptive-expired-row", True, id="preemptive-pinned-expired-row"),
+    pytest.param("after-rejection", False, id="after-rejection"),
+    pytest.param("after-rejection", True, id="after-rejection-pinned"),
+])
+@pytest.mark.parametrize("status,body,category,cooldown", [
+    pytest.param(400, _exchange_payload("InvalidParameter", nested="refresh token and client not match"),
+                 "refresh_token_client_mismatch", 5, id="client-mismatch"),
+    pytest.param(400, _exchange_payload("invalid_token"), "auth", 30, id="confirmed-auth-400"),
+    pytest.param(429, _exchange_payload("invalid_token"), "rate_limit", 30, id="rate-limit"),
+    pytest.param(503, _exchange_payload("invalid_token"), "upstream", 5, id="upstream-error"),
+    pytest.param(403, "", "forbidden", 30, id="bare-403"),
+    pytest.param(403, _exchange_payload("invalid_token"), "auth", 30, id="confirmed-auth-403"),
+    pytest.param(401, "", "auth", 30, id="confirmed-auth-401"),
+])
+def test_trae_refresh_failure_keeps_wire_status_without_token_writeback(
+    isolated_db, monkeypatch, tmp_path, mock_trae_http, stream, phase, pinned, status, body, category, cooldown,
+):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from providers.traework import chat, llm_chat, token
+
+    private_pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode("ascii")
+    monkeypatch.setenv("CB_TRAEWORK_AUTH_DIR", str(tmp_path))
+    auth_path = _storage_file(tmp_path, {"token": "old-access", "refreshToken": "old-refresh", "userId": "tw"})
+    before = auth_path.read_bytes()
+    account_id = db.add_account({
+        "name": "tw", "uid": "tw", "provider": "traework",
+        "access_token": "old-access", "refresh_token": "old-refresh",
+        "expires_at": 9_999_999_999_999 if phase == "after-rejection" or pinned else 1,
+        "status": "expired" if phase == "preemptive-expired-row" else "active",
+        "extra": {"host": "https://mock.invalid", "auth_path": str(auth_path), "private_key_pem": private_pem},
+    })
+    account = db.get_account(account_id)
+    if pinned:
+        sibling_id = db.add_account({
+            "name": "sibling", "uid": "sibling", "provider": "traework", "access_token": "sibling-access",
+        })
+    monkeypatch.setattr(chat.auth_manager, "_now", lambda: 100.0)
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.method == "POST"
+        assert request.headers["x-cloudide-token"] == "old-access"
+        if request.url.path == llm_chat.LLM_CHAT_PATH:
+            return httpx.Response(401, text=_SECRET_MESSAGE)
+        assert request.url.path == token.EXCHANGE_PATH
+        assert request.url.host == "mock.invalid"
+        assert json.loads(request.content)["RefreshToken"] == "old-refresh"
+        return httpx.Response(status, **({"json": body} if isinstance(body, dict) else {"text": body}))
+
+    mock_trae_http(respond)
+    with chat.auth_manager.pinned_account(account) if pinned else nullcontext():
+        result = asyncio.run(chat.chat_completions({
+            "model": "auto", "messages": [{"role": "user", "content": "hi"}], "stream": stream,
+        }, None))
+        assert chat.auth_manager.account_is_cooling_down(account_id)
+        assert asyncio.run(chat._pick(set())) is None
+    if pinned:
+        assert db.get_account(sibling_id)["total_requests"] == 0
+        assert chat.auth_manager._failure_state(sibling_id)[0] == 0
+
+    diagnostic = f"ExchangeToken failed: HTTP {status} ({category})"
+    if category == "auth":
+        diagnostic += "；请打开 TraeWork 重新登录后再导入"
+    assert result == ("error", (status, {"error": {
+        "message": diagnostic, "type": "server_error", "code": "account_unavailable",
+    }}))
+    expected_calls = [llm_chat.LLM_CHAT_PATH] if phase == "after-rejection" else []
+    expected_calls.append(token.EXCHANGE_PATH)
+    assert calls == expected_calls
+    assert chat.auth_manager._failure_state(account_id) == (1, 100.0 + cooldown, 100.0)
+    if phase == "after-rejection":
+        with db.connection() as conn:
+            assert [tuple(row) for row in conn.execute(
+                "SELECT account_id, status_code, finish_reason, error_msg FROM logs"
+            )] == [(account_id, status, "error", diagnostic)]
+    saved = db.get_account(account_id)
+    assert saved["total_requests"] == account["total_requests"] + int(phase == "after-rejection")
+    assert saved["status"] == ("expired" if category == "auth" else account["status"])
+    for field in ("access_token", "refresh_token", "expires_at", "refresh_expires_at", "extra"):
+        assert saved[field] == account[field]
+    assert auth_path.read_bytes() == before
+    assert not auth_path.with_name("storage.json.buddy2api.bak").exists()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("status,expected_status", [(403, "active"), (401, "expired")])
+def test_trae_http_rejection_after_successful_refresh(
+    isolated_db, monkeypatch, mock_trae_http, stream, status, expected_status,
+):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from providers.traework import chat, llm_chat, token
+
+    private_pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode("ascii")
+    account_id = db.add_account({
+        "name": "tw", "uid": "tw", "provider": "traework",
+        "access_token": "old-access", "refresh_token": "old-refresh", "expires_at": 9_999_999_999_999,
+        "extra": {"host": "https://mock.invalid", "private_key_pem": private_pem},
+    })
+    monkeypatch.setattr(chat.auth_manager, "_now", lambda: 100.0)
+    calls = []
+
+    def respond(request):
+        path = request.url.path
+        calls.append((path, request.headers["x-cloudide-token"]))
+        assert request.method == "POST"
+        if path == llm_chat.LLM_CHAT_PATH:
+            return httpx.Response(status)
+        assert path == token.EXCHANGE_PATH and request.url.host == "mock.invalid"
+        assert json.loads(request.content)["RefreshToken"] == "old-refresh"
+        assert db.get_account(account_id)["status"] == "active"
+        assert chat.auth_manager._failure_state(account_id)[0] == 0
+        return httpx.Response(200, json={"Result": {
+            "Token": "new-access", "RefreshToken": "new-refresh", "TokenExpireAt": "2099-01-01T00:00:00Z",
+        }})
+
+    mock_trae_http(respond)
+    result = asyncio.run(chat.chat_completions({
+        "model": "auto", "messages": [{"role": "user", "content": "hi"}], "stream": stream,
+    }, None))
+
+    diagnostic = f"TraeWork upstream HTTP {status} (auth)"
+    assert result == ("error", (status, {"error": {"message": diagnostic, "type": "server_error"}}))
+    assert calls == [
+        (llm_chat.LLM_CHAT_PATH, "old-access"), (token.EXCHANGE_PATH, "old-access"),
+        (llm_chat.LLM_CHAT_PATH, "new-access"),
+    ]
+    assert chat.auth_manager._failure_state(account_id) == (1, 130.0, 100.0)
+    assert chat.auth_manager.account_is_cooling_down(account_id)
+    with db.connection() as conn:
+        assert [tuple(row) for row in conn.execute(
+            "SELECT account_id, stream, status_code, finish_reason, error_msg FROM logs"
+        )] == [(account_id, int(stream), status, "error", diagnostic)]
+    saved = db.get_account(account_id)
+    assert saved["total_requests"] == 1
+    assert saved["access_token"] == "new-access" and saved["refresh_token"] == "new-refresh"
+    assert saved["status"] == expected_status
+
+
+def test_exchange_2xx_non_dict_json_is_bounded_error(monkeypatch):
+    from providers.traework import token
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return ["not", "an", "exchange", "payload"]
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            return FakeResponse()
+
+    monkeypatch.setattr(token.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(token, "_load_device_key", lambda value: object())
+    monkeypatch.setattr(token, "_device_proof", lambda refresh, key: {})
+    account = {
+        "id": 22,
+        "access_token": "access",
+        "refresh_token": "refresh",
+        "extra": {"private_key_pem": "synthetic", "public_key_pem": "synthetic-public"},
+    }
+
+    with pytest.raises(token.TraeWorkAuthError) as caught:
+        asyncio.run(token.refresh_account(account))
+    error = caught.value
+    assert error.status_code == 502
+    assert str(error) == "ExchangeToken response missing Token"
+    assert "not an exchange payload" not in str(error)

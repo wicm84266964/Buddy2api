@@ -325,26 +325,74 @@ def _openai_json(
     }
 
 
+def _refresh_unavailable(exc: TraeWorkAuthError) -> TraeWorkAuthError:
+    # Preserve the sanitized wire diagnostic, but scope the error to the
+    # account so the router can fail over even when ExchangeToken returns 400.
+    return TraeWorkAuthError(
+        str(exc),
+        status=exc.status_code or 503,
+        code="account_unavailable",
+        category="account_unavailable",
+    )
+
+
+async def _renew_account(account: dict) -> dict:
+    try:
+        return await refresh_account(account)
+    except TraeWorkAuthError as exc:
+        _mark_failure(int(account["id"]), exc.status_code or 503, exc)
+        raise
+
+
 async def _pick(tried: set[int]) -> dict | None:
-    account = auth_manager.pick_account(tried, provider=CHANNEL_ID)
-    if account:
-        if is_token_expired(account):
-            try:
-                return await refresh_account(account)
-            except TraeWorkAuthError:
-                pass
-        else:
+    # A dispatcher pin is a hard boundary: never try a sibling account while
+    # this hop is pinned, including when refreshing the pinned account fails.
+    pinned = auth_manager.pinned_for(CHANNEL_ID)
+    if pinned is not None:
+        account_id = int(pinned.get("id") or 0)
+        if not account_id or account_id in tried or auth_manager.account_is_cooling_down(account_id):
+            return None
+        account = db.get_account(account_id) or pinned
+        if account.get("status") != "expired" and not is_token_expired(account):
             return account
+        try:
+            return await _renew_account(account)
+        except TraeWorkAuthError as exc:
+            raise _refresh_unavailable(exc) from exc
+
+    # Pick all eligible active accounts before falling back to explicitly
+    # expired rows.  This prevents one stale active token from hiding a good
+    # sibling, while keeping the existing async picker contract intact.
+    excluded = set(tried)
+    refresh_error = None
+    for _ in range(len(db.list_accounts(provider=CHANNEL_ID)) + 1):
+        account = auth_manager.pick_account(excluded, provider=CHANNEL_ID)
+        if not account:
+            break
+        account_id = int(account.get("id") or 0)
+        if not is_token_expired(account):
+            return account
+        excluded.add(account_id)
+        try:
+            return await _renew_account(account)
+        except TraeWorkAuthError as exc:
+            refresh_error = exc
+
     expired = [
         row
         for row in db.list_accounts(provider=CHANNEL_ID)
-        if row.get("status") == "expired" and row.get("id") not in tried
+        if row.get("status") == "expired" and row.get("id") not in excluded
     ]
     for row in expired:
-        try:
-            return await refresh_account(row)
-        except TraeWorkAuthError:
+        if auth_manager.account_is_cooling_down(int(row["id"])):
             continue
+        try:
+            return await _renew_account(row)
+        except TraeWorkAuthError as exc:
+            refresh_error = exc
+
+    if refresh_error is not None:
+        raise _refresh_unavailable(refresh_error) from refresh_error
     return None
 
 
@@ -483,11 +531,16 @@ async def _collect_llm(account: dict, payload: dict, model: str) -> dict:
     reasoning = []
     calls: dict[int, dict] = {}
     usage = None
-    finish = "stop"
+    finish = None
+    saw_output = False
     async for event in iter_llm_events(account, payload, model):
         if event["kind"] == "usage":
             usage = event["usage"]
         elif event["kind"] == "output":
+            if _has_llm_output(event):
+                saw_output = True
+                # Only a terminal event after the last business output completes the turn.
+                finish = None
             if event["text"]:
                 text.append(event["text"])
             if event["reasoning"]:
@@ -502,8 +555,12 @@ async def _collect_llm(account: dict, payload: dict, model: str) -> dict:
                     slot["function"]["name"] = function["name"]
                 if function.get("arguments"):
                     slot["function"]["arguments"] += str(function["arguments"])
-        elif event["kind"] == "done" and event.get("finish_reason"):
-            finish = event["finish_reason"]
+        elif event["kind"] == "done":
+            finish = event.get("finish_reason") or "stop"
+    if not saw_output:
+        raise TraeWorkChatError("TraeWork stream ended without output", status_code=503)
+    if finish is None:
+        raise TraeWorkChatError("TraeWork stream ended before a terminal event", status_code=502)
     return {
         "text": "".join(text),
         "reasoning": "".join(reasoning),
@@ -513,6 +570,102 @@ async def _collect_llm(account: dict, payload: dict, model: str) -> dict:
     }
 
 
+def _transport_error(exc: Exception) -> TraeWorkChatError:
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return TraeWorkChatError("TraeWork upstream request timed out", status_code=504)
+    return TraeWorkChatError("TraeWork upstream transport failed", status_code=503)
+
+
+def _mark_failure(account_id: int, status: int, failure: TraeWorkAuthError | TraeWorkChatError) -> None:
+    reauth = failure.reauth if isinstance(failure, TraeWorkAuthError) else failure.auth_rejected
+    # The shared manager couples 401/403 to expiry. Only a classified reauth
+    # may expire a row; bare 403 still gets the same backoff as a 429.
+    # These internal statuses never replace the status used in responses or logs.
+    account_status = 401 if reauth else 429 if status in {401, 403} else status
+    auth_manager.mark_account_failure(account_id, account_status)
+
+
+def _stream_error(exc: TraeWorkChatError) -> bytes:
+    if exc.request_error:
+        code = kind = "invalid_request_error"
+    elif exc.category == "rate_limit":
+        code = kind = "rate_limit_error"
+    elif exc.category == "auth":
+        code = kind = "authentication_error"
+    else:
+        code, kind = "upstream_stream_error", "server_error"
+    body = {"error": {"status": exc.status_code, "code": code, "type": kind, "message": str(exc)}}
+    return f"data: {json.dumps(body, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+def _has_llm_output(event: dict) -> bool:
+    if event["kind"] != "output":
+        return False
+    if event["text"] or event["reasoning"]:
+        return True
+    # An empty tool placeholder is not business output. Leave parsing and
+    # forwarding of tool payloads unchanged once there is real output.
+    return any(
+        call.get("id") or call["function"].get("name") or call["function"].get("arguments")
+        for call in event["tool_calls"]
+    )
+
+
+async def _prime_llm_stream(events) -> tuple[dict, dict | None]:
+    """Commit only to output; keep the latest usage in the successful prelude."""
+    usage = None
+    try:
+        async for event in events:
+            if _has_llm_output(event):
+                return event, usage
+            if event["kind"] == "usage":
+                usage = event["usage"]
+            elif event["kind"] == "done":
+                break
+        raise TraeWorkChatError("TraeWork stream ended without output", status_code=503)
+    except BaseException:
+        await close_stream(events)
+        raise
+
+
+async def _forward_llm_stream(events, first, usage, account, name, started, api_key_info):
+    saw_tools = False
+    failure = None
+    event = first
+    try:
+        while True:
+            if _has_llm_output(event):
+                calls = event["tool_calls"]
+                saw_tools = saw_tools or bool(calls)
+                yield _llm_chunk(name, text=event["text"], reasoning=event["reasoning"], tool_calls=calls or None)
+            elif event["kind"] == "usage":
+                usage = event["usage"]
+            elif event["kind"] == "done":
+                finish = "tool_calls" if saw_tools else (event.get("finish_reason") or "stop")
+                break
+            event = await anext(events)
+    except StopAsyncIteration:
+        failure = TraeWorkChatError("TraeWork stream ended before a terminal event", status_code=502)
+    except TraeWorkChatError as exc:
+        failure = exc
+    except (httpx.HTTPError, TimeoutError) as exc:
+        failure = _transport_error(exc)
+    finally:
+        await close_stream(events)
+
+    account_id = int(account["id"])
+    if failure:
+        if not failure.request_error:
+            _mark_failure(account_id, failure.status_code, failure)
+        _log(api_key_info, account, name, True, "error", failure.status_code, str(failure), started, usage)
+        yield _stream_error(failure)
+    else:
+        auth_manager.mark_account_success(account_id)
+        _log(api_key_info, account, name, True, finish, 200, "", started, usage)
+        yield _llm_chunk(name, finish=finish, usage=usage)
+    yield b"data: [DONE]\n\n"
+
+
 async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
     requested = str(payload.get("model") or "auto")
     model = translate_model(requested)
@@ -520,9 +673,21 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
     tried: set[int] = set()
     last_error = None
     refreshed: set[int] = set()
+    retry_account: dict | None = None
     max_attempts = auth_manager.account_attempt_limit(CHANNEL_ID, refresh_retry=True)
     for _ in range(max_attempts):
-        account = await _pick(tried)
+        if retry_account is not None:
+            account, retry_account = retry_account, None
+        else:
+            try:
+                account = await _pick(tried)
+            except TraeWorkAuthError as exc:
+                status = exc.status_code or 503
+                return ("error", (status, {"error": {
+                    "message": str(exc)[:240],
+                    "type": "server_error",
+                    "code": "account_unavailable",
+                }}))
         if not account:
             break
         account_id = int(account["id"])
@@ -532,42 +697,9 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
             shown = requested
             if stream:
                 events = iter_llm_events(account, payload, model)
-                try:
-                    first = await events.__anext__()
-                except StopAsyncIteration:
-                    first = {"kind": "done", "finish_reason": "stop"}
-
-                async def _forward(current=account, opened=events, head=first, name=shown, started=t0):
-                    saw_tools = False
-                    finish = "stop"
-                    usage = None
-                    try:
-                        pending = [head]
-                        while pending or True:
-                            event = pending.pop(0) if pending else await opened.__anext__()
-                            if event["kind"] == "usage":
-                                usage = event["usage"]
-                            elif event["kind"] == "output":
-                                calls = event["tool_calls"]
-                                if calls:
-                                    saw_tools = True
-                                if event["text"] or event["reasoning"] or calls:
-                                    yield _llm_chunk(name, text=event["text"], reasoning=event["reasoning"], tool_calls=calls or None)
-                            elif event["kind"] == "done":
-                                finish = "tool_calls" if saw_tools else (event.get("finish_reason") or "stop")
-                                break
-                    except StopAsyncIteration:
-                        pass
-                    except TraeWorkChatError as exc:
-                        yield _llm_chunk(name, text=str(exc)[:240])
-                        finish = "stop"
-                    await close_stream(opened)
-                    yield _llm_chunk(name, finish=finish, usage=usage)
-                    auth_manager.mark_account_success(int(current["id"]))
-                    _log(api_key_info, current, name, True, finish, 200, "", started, usage)
-                    yield b"data: [DONE]\n\n"
-
-                return ("stream", ClosingStream(_forward(), upstream=events))
+                first, usage = await _prime_llm_stream(events)
+                output = _forward_llm_stream(events, first, usage, account, shown, t0, api_key_info)
+                return ("stream", ClosingStream(output, upstream=events))
             turn = await _collect_llm(account, payload, model)
             auth_manager.mark_account_success(account_id)
             _log(api_key_info, account, shown, False, turn["finish"], 200, "", t0, turn.get("usage"))
@@ -588,21 +720,45 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
                 },
             )
         except TraeWorkChatError as exc:
+            if exc.request_error:
+                error_type = "invalid_request_error"
+                return ("error", (exc.status_code, {"error": {"message": str(exc)[:240], "type": error_type, "category": exc.category}}))
+            refresh_failure = None
+            refresh_succeeded = False
             if exc.retry_auth and account_id not in refreshed:
                 refreshed.add(account_id)
-                tried.discard(account_id)
                 try:
-                    await refresh_account(account)
-                except TraeWorkAuthError:
-                    pass
-            auth_manager.mark_account_failure(account_id, exc.status_code)
-            last_error = ("error", (exc.status_code, {"error": {"message": str(exc)[:240], "type": "server_error"}}))
-            _log(api_key_info, account, requested, stream, "error", exc.status_code, str(exc)[:240], t0)
+                    # Keep the returned record locally.  This is important for
+                    # mocked pickers and avoids expiring a record whose refresh
+                    # just succeeded before its retry is attempted.
+                    retry_account = await _renew_account(account)
+                    tried.discard(account_id)
+                    refresh_succeeded = True
+                except TraeWorkAuthError as refresh_exc:
+                    refresh_failure = refresh_exc
+            if refresh_succeeded:
+                continue
+            if refresh_failure is not None:
+                failure = _refresh_unavailable(refresh_failure)
+            else:
+                failure = exc
+                _mark_failure(account_id, exc.status_code, exc)
+            status = failure.status_code or 503
+            error = {
+                "message": str(failure)[:240],
+                "type": "server_error",
+            }
+            if refresh_failure is not None:
+                error["code"] = "account_unavailable"
+            last_error = ("error", (status, {"error": error}))
+            _log(api_key_info, account, requested, stream, "error", status, str(failure)[:240], t0)
             continue
-        except (TraeWorkAuthError, httpx.HTTPError) as exc:
-            auth_manager.mark_account_failure(account_id, 503)
-            last_error = ("error", (503, {"error": {"message": str(exc)[:240], "type": "server_error"}}))
-            _log(api_key_info, account, requested, stream, "error", 503, str(exc)[:240], t0)
+        except (TraeWorkAuthError, httpx.HTTPError, TimeoutError) as exc:
+            failure = exc if isinstance(exc, TraeWorkAuthError) else _transport_error(exc)
+            status = failure.status_code or 503
+            _mark_failure(account_id, status, failure)
+            last_error = ("error", (status, {"error": {"message": str(failure), "type": "server_error"}}))
+            _log(api_key_info, account, requested, stream, "error", status, str(failure), t0)
             continue
     return last_error or (
         "error",

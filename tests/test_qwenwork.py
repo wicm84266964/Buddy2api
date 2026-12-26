@@ -255,6 +255,12 @@ def test_qwenwork_partial_output_exception_does_not_rotate(monkeypatch):
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("wire,status,code,error_type,retryable", [
     ("http", 400, "invalid_image", "invalid_request_error", False),
+    ("http", 401, None, "server_error", True),
+    ("http", 402, None, "server_error", True),
+    ("http", 403, None, "server_error", True),
+    ("http", 413, None, "server_error", False),
+    ("http", 429, None, "server_error", True),
+    ("http", 503, None, "server_error", True),
     ("http", 422, "invalid_image_format", "invalid_request_error", False),
     ("http", 500, "unsupported_image_media_type", "server_error", False),
     ("http", 500, "server_error", "server_error", True),
@@ -348,6 +354,124 @@ def test_chat_preserves_bounded_upstream_errors(monkeypatch, stream, wire, statu
         assert secret not in rendered
     assert router._responses_error_is_retryable(status, detail) is retryable
     assert picks == ([set(), {1}] if retryable and not (stream and wire == "late_sse") else [set()])
+
+
+@pytest.mark.parametrize("cross", [False, True], ids=["provider-local", "router-pinned"])
+@pytest.mark.parametrize("stream,status,fields,retryable,prefix", [
+    pytest.param(stream, status, fields, retryable, None, id=f"{wire}-{case}")
+    for stream, wire in [(False, "json"), (True, "sse")]
+    for status, fields, retryable, case in [
+        (500, {"type": "authentication_error"}, True, "auth"),
+        (400, {"code": "insufficient_quota", "type": "invalid_request_error"}, True, "quota"),
+        (400, {"code": "insufficient_balance", "type": "invalid_request_error"}, True, "balance"),
+        (400, {"type": "insufficient_balance"}, False, "type-only-balance"),
+        (500, {"code": "invalid_image_format", "type": "authentication_error"}, False, "invalid-image"),
+        (503, {"code": "invalid_parameter", "type": "server_error"}, False, "explicit-503"),
+        (503, {"code": "invalid_request_error", "type": "server_error"}, False, "request-code-503"),
+        (503, {"type": "invalid_request_error"}, True, "generic-type-503"),
+    ]
+] + [
+    pytest.param(True, 500, {"type": "authentication_error"}, True, {"content": "partial"}, id="late-auth"),
+    pytest.param(True, 400, {"code": "insufficient_quota", "type": "invalid_request_error"},
+                 True, {"reasoning_content": "partial"}, id="late-quota"),
+])
+def test_qwenwork_account_failover(monkeypatch, cross, stream, status, fields, retryable, prefix):
+    from contextlib import asynccontextmanager
+    from functools import partial
+    from types import SimpleNamespace
+
+    import httpx
+    from providers.qwenwork import chat
+
+    accounts = [{"id": i, "provider": "qwenwork"} for i in (1, 2)]
+    attempted, failures, successes, refreshed = [], [], [], []
+    error = {"error": {**fields, "message": "first account rejected request"}}
+    done = b"data: [DONE]\n\n"
+
+    def sse(event):
+        return b"data: " + json.dumps(event).encode() + b"\n\n"
+
+    def respond(request):
+        aid = int(request.headers["test-account"])
+        attempted.append((aid, chat.auth_manager.pinned_for("qwenwork")))
+        if aid == 1:
+            if stream:
+                start = sse({"choices": [{"delta": prefix}]}) if prefix else b""
+                return httpx.Response(200, content=start + sse({"statusCodeValue": status, "body": error}))
+            return httpx.Response(status, json=error)
+        return httpx.Response(200, content=sse({"choices": [{
+            "delta": {"content": "fallback"}, "finish_reason": "stop",
+        }]}) + done)
+
+    def pick(tried, *, provider):
+        pinned = chat.auth_manager.pinned_for(provider)
+        pool = [pinned] if pinned is not None else accounts
+        return next((account for account in pool if account["id"] not in tried), None)
+
+    async def refresh(account):
+        refreshed.append(account["id"])
+        return account
+
+    @asynccontextmanager
+    async def slot(account):
+        yield
+
+    provider = SimpleNamespace(translate_model=lambda name: name, list_models=lambda: [],
+                               chat_completions=chat.chat_completions)
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1" if cross else "0")
+    monkeypatch.setattr(providers, "get_provider", lambda channel: provider if channel == "qwenwork" else None)
+    monkeypatch.setattr(chat.auth_manager, "pick_account", pick)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failures.append(args))
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", successes.append)
+    monkeypatch.setattr(chat.auth_manager, "note_dispatched_account", lambda account: None)
+    # Keep the real attempt limit (>1 even when pinned). An expired sibling is
+    # not in this request's queue and must not be refreshed inside a pinned hop.
+    monkeypatch.setattr(chat.db, "list_accounts", lambda **kw: [
+        *[dict(account, status="active") for account in accounts],
+        {"id": 3, "provider": "qwenwork", "status": "expired"},
+    ])
+    monkeypatch.setattr(chat, "refresh_account", refresh)
+    monkeypatch.setattr(chat, "_packed_request", lambda account, *args: (
+        "https://qwenwork.invalid/chat", {"test-account": str(account["id"])}, b"{}",
+    ))
+    monkeypatch.setattr(chat, "_log", lambda *args, **kw: None)
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.httpx, "AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)))
+
+    async def run():
+        payload = {"model": "qwork-advanced", "stream": stream,
+                   "messages": [{"role": "user", "content": "ping"}]}
+        kind, value = await router._walk_account_queue(
+            payload["model"], payload, {}, [("qwenwork", account) for account in accounts],
+        )
+        return kind, b"".join(await _collect_qwen_async(value)) if kind == "stream" else value
+
+    kind, value = asyncio.run(run())
+    rotated = retryable and prefix is None
+    expected_accounts = accounts if rotated else accounts[:1]
+    assert attempted == [(account["id"], account if cross else None) for account in expected_accounts]
+    assert refreshed == []
+    assert failures == ([(1, status)] if retryable else [])
+    assert successes == ([2] if rotated else [])
+    if prefix:
+        assert kind == "stream"
+        frames = [json.loads(line[6:]) for line in value.splitlines()
+                  if line.startswith(b"data: ") and line != b"data: [DONE]"]
+        assert len(frames) == 2
+        assert frames[0]["choices"][0]["delta"] == prefix
+        assert frames[1]["error"] == {**error["error"], "status": status}
+    elif stream:
+        assert kind == "stream" and value.endswith(done)
+        frame = json.loads(value.splitlines()[0][6:])
+        if retryable:
+            assert frame["choices"][0]["delta"]["content"] == "fallback"
+        else:
+            assert frame["error"] == {**error["error"], "status": status}
+    elif retryable:
+        assert kind == "json" and value["choices"][0]["message"]["content"] == "fallback"
+    else:
+        assert kind == "error" and value == (status, {"error": {**error["error"], "status": status}})
 
 
 @pytest.mark.parametrize("code", sorted({

@@ -756,8 +756,6 @@ def _responses_image_payload(model="xchat", stream=False):
 
 @pytest.mark.parametrize(('status', 'code', 'error_type'), [
     (400, 'invalid_image', 'invalid_request_error'),
-    (401, 'invalid_api_key', 'authentication_error'),
-    (403, None, 'upstream_error'),
     (422, 'invalid_parameter', 'invalid_request_error'),
     (422, None, 'server_error'),
     (500, 'image_content_policy_violation', 'server_error'),
@@ -785,6 +783,25 @@ def test_responses_cross_channel_stops_on_request_error(
     assert fail.calls == 1
     assert ok.calls == 0
     assert result == expected
+
+
+@pytest.mark.parametrize("status,code,kind", [
+    (401, "invalid_api_key", "authentication_error"), (403, None, "upstream_error"),
+])
+def test_responses_rotates_on_upstream_account_auth(two_cross_channels, monkeypatch, status, code, kind):
+    fail, ok = two_cross_channels
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+
+    async def reject(_payload, _info):
+        fail.calls += 1
+        return "error", (status, {"error": {"code": code, "type": kind}})
+
+    monkeypatch.setattr(fail, "chat_completions", reject)
+    result = asyncio.run(router.responses_after_name(
+        "xchat", {"input": "hello"}, {"default_channel": "*"},
+    ))
+    assert result[0] == "json"
+    assert fail.calls == ok.calls == 1
 
 
 @pytest.mark.parametrize("fields", [
@@ -874,7 +891,9 @@ def test_chat_qoder_queue_only_retries_transient_errors(monkeypatch, stream, sta
             assert kind == "json"
         elif stream:
             assert kind == "stream"
-            assert [json.loads(chunk.decode()[6:]) async for chunk in result] == [error]
+            chunks = [chunk async for chunk in result]
+            assert json.loads(chunks[0].decode()[6:]) == error
+            assert chunks[1:] == [b"data: [DONE]" + bytes([10, 10])]
         else:
             assert (kind, result) == ("error", (status, error))
 
