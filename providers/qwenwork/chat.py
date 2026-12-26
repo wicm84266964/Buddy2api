@@ -873,10 +873,11 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
         failure = None
         secrets = (str(account.get("access_token") or ""), str(account.get("refresh_token") or ""))
         usage: dict = {}
-        usage_trailers: list[bytes] = []
-        trailer_usage: dict = {}
+        usage_trailers: list[tuple[dict, str]] = []
         forwarded_usage: dict = {}
-        deferred_usage_keys: set[str] = set()
+        # Each key belongs to its latest source frame. A pending key names a
+        # trailer index, or None for usage from a suppressed choice chunk.
+        pending_usage: dict[str, int | None] = {}
         finish = "stop"
         try:
             url, headers, packed = _packed_request(account, raw, upstream_model)
@@ -889,19 +890,19 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                             usage.update(frame_usage)
                             if choice is None:
                                 # Do not expose trailers from an attempt that may still fail.
-                                usage_trailers.append(f"data: {inner}\n\n".encode("utf-8"))
-                                trailer_usage.update(frame_usage)
-                                deferred_usage_keys.difference_update(frame_usage)
+                                pending_usage.update(dict.fromkeys(frame_usage, len(usage_trailers)))
+                                usage_trailers.append((item, inner))
                                 continue
                             inner_finish = choice.get("finish_reason")
                             finish = inner_finish or finish
                             if has_output or (inner_finish and output_started):
                                 output_started = True
                                 forwarded_usage.update(frame_usage)
-                                deferred_usage_keys.difference_update(frame_usage)
+                                for key in frame_usage:
+                                    pending_usage.pop(key, None)
                                 yield f"data: {inner}\n\n".encode("utf-8")
-                            elif frame_usage:
-                                deferred_usage_keys.update(frame_usage)
+                            else:
+                                pending_usage.update(dict.fromkeys(frame_usage))
             except _SSEFailure as exc:
                 failure = exc.failure
             if failure is not None:
@@ -917,13 +918,22 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                 continue
             auth_manager.mark_account_success(account["id"])
             _log(api_key_info, account, model_name, True, *token_counts(usage), finish, 200, "", t0, usage=usage)
-            for trailer in usage_trailers:
-                yield trailer
-            # Only supplement final values from validated, non-output chunks.
-            # The resulting subset need not contain a count or credit itself.
-            forwarded_usage.update(trailer_usage)
+            # Replay only the keys still owned by each trailer. A later source
+            # frame supersedes an earlier value even if it was sent immediately.
+            for index, (trailer, inner) in enumerate(usage_trailers):
+                frame_usage = trailer["usage"]
+                remaining = {key: value for key, value in frame_usage.items()
+                             if pending_usage.get(key) == index}
+                if not remaining:
+                    continue
+                if len(remaining) != len(frame_usage):
+                    inner = json.dumps({**trailer, "usage": remaining}, ensure_ascii=False, separators=(",", ":"))
+                yield f"data: {inner}\n\n".encode("utf-8")
+            # Suppressed choices contribute only the difference from what was
+            # sent directly. This subset need not contain a count or credit.
             missing = {key: value for key, value in usage.items()
-                       if key in deferred_usage_keys and forwarded_usage.get(key) != value}
+                       if key in pending_usage and pending_usage[key] is None
+                       and (key not in forwarded_usage or forwarded_usage[key] != value)}
             if missing:
                 yield f"data: {json.dumps({'choices': [], 'usage': missing})}\n\n".encode("utf-8")
             if output_started:

@@ -991,6 +991,119 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     assert (log["prompt_tokens"], log["completion_tokens"], log["total_tokens"], log["credit"]) == expected_counts
 
 
+@pytest.mark.parametrize("case", ["reviewer", "late-trailer", "partial-trailer", "multiple", "failure"])
+def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
+    from contextlib import asynccontextmanager
+
+    import httpx
+    from providers.qwenwork import chat
+
+    def counts(prompt, cached, **extra):
+        return {"prompt_tokens": prompt, "prompt_tokens_details": {"cached_tokens": cached}, **extra}
+
+    content = {"choices": [{"delta": {"content": "Hello"}, "finish_reason": None}]}
+    empty = {"choices": [{"delta": {}, "finish_reason": None}], "usage": counts(10, 5)}
+    trailer = {"choices": [], "usage": counts(11, 6)}
+    finish = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": counts(12, 7)}
+    expected = finish["usage"]
+    source = [content, empty, trailer, finish, "[DONE]"]
+    expected_frames = [content, finish]
+    if case == "late-trailer":
+        source = [content, empty, finish, "[DONE]", trailer]
+        expected = trailer["usage"]
+        expected_frames.append(trailer)
+    elif case == "partial-trailer":
+        empty["usage"]["total_tokens"] = 40
+        trailer.update(id="partial", usage=counts(11, 6, completion_tokens=4))
+        remaining_trailer = {**trailer, "usage": {"completion_tokens": 4}}
+        supplement = {"choices": [], "usage": {"total_tokens": 40}}
+        expected = counts(12, 7, completion_tokens=4, total_tokens=40)
+        expected_frames.extend((remaining_trailer, supplement))
+    elif case == "multiple":
+        trailer.update(id="early", usage=counts(11, 6, completion_tokens=4, credit=1))
+        empty["usage"]["credit"] = 2
+        late = {"id": "late", "choices": [], "usage": {"prompt_tokens": 13, "total_tokens": 20, "credit": 3}}
+        last_empty = {**empty, "usage": counts(12, 8)}
+        source = [content, trailer, empty, finish, late, last_empty, "[DONE]"]
+        expected = counts(12, 8, completion_tokens=4, total_tokens=20, credit=3)
+        expected_frames.extend((
+            {**trailer, "usage": {"completion_tokens": 4}},
+            {**late, "usage": {"total_tokens": 20, "credit": 3}},
+            # The last empty delta restores the directly sent count, so only
+            # its changed cache details need to be sent.
+            {"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 8}}},
+        ))
+    elif case == "failure":
+        trailer["usage"]["credit"] = 99
+        empty["usage"]["total_tokens"] = 99
+        source.append(_qwenwork_envelope(None, status=429))
+
+    def respond(_request):
+        wire = "".join(f"data: {frame if isinstance(frame, str) else json.dumps(frame)}\n\n" for frame in source)
+        return httpx.Response(200, text=wire)
+
+    @asynccontextmanager
+    async def slot(_account):
+        yield
+
+    async def pick(tried):
+        assert not tried
+        return {"id": 1, "name": "synthetic"}
+
+    logged_usage, records = [], []
+    log_request = chat._log
+
+    def log_with_usage(*args, **kwargs):
+        logged_usage.append(kwargs.get("usage"))
+        log_request(*args, **kwargs)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_packed_request", lambda *args: ("https://upstream.test/chat", {}, "{}"))
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 1)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: None)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", lambda *args: None)
+    monkeypatch.setattr(chat.db, "record_request", records.append)
+    monkeypatch.setattr(chat, "_log", log_with_usage)
+
+    async def run():
+        kind, result = await chat.chat_completions({"model": "deepseek-flash"}, None)
+        if case == "failure":
+            assert kind == "error"
+            assert result[0] == 429
+        else:
+            assert kind == "json"
+            assert result["usage"] == expected
+        kind, result = await chat.chat_completions({"model": "deepseek-flash", "stream": True}, None)
+        assert kind == "stream"
+        return [frame.decode().strip().removeprefix("data: ") async for frame in result]
+
+    output = asyncio.run(run())
+    if case == "failure":
+        assert [json.loads(frame) for frame in output[:-1]] == expected_frames
+        detail = json.loads(output[-1])
+        assert detail["error"]["status"] == 429
+        assert "usage" not in detail
+        assert [(row["stream"], row["status_code"], row["finish_reason"]) for row in records] == [
+            (0, 429, "error"), (1, 429, "error"),
+        ]
+        return
+
+    assert logged_usage == [expected, expected]
+    assert [(row["stream"], row["status_code"], row["prompt_tokens"]) for row in records] == [
+        (0, 200, expected["prompt_tokens"]), (1, 200, expected["prompt_tokens"]),
+    ]
+    assert output[-1] == "[DONE]"
+    frames = [json.loads(frame) for frame in output[:-1]]
+    accumulated = {}
+    for frame in frames:
+        accumulated.update(frame.get("usage", {}))
+    assert accumulated == expected
+    assert frames == expected_frames
+
+
 def test_static_models_include_live_and_legacy_ids():
     assert "pro" in STATIC_MODELS
     assert "flash" in STATIC_MODELS
