@@ -3457,7 +3457,7 @@ def test_nonstream_collection_validates_completion(monkeypatch, isolated_db, ter
 
     monkeypatch.setattr(proxy.httpx, "AsyncClient", Client)
     result = asyncio.run(proxy._collect_stream(
-        "https://upstream.test", {}, {}, {"id": 1}, None, "test", time.time()
+        "https://upstream.test", {}, {"model": "fixture-model"}, {"id": 1}, None, "test", time.time()
     ))
     if valid:
         assert result[0] == "json"
