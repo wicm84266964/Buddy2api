@@ -513,7 +513,9 @@ def _is_stream_metadata(payload) -> bool:
 
 
 _ENVELOPE_KEYS = frozenset({"body", "headers", "statusCodeValue", "statusCode"})
-_CHUNK_KEYS = frozenset({"usage", "choices", "id", "object", "created", "model", "system_fingerprint", "service_tier"})
+# QwenWork attaches provider-side accounting metadata to trailers and chunks.
+_PROVIDER_METADATA_KEYS = frozenset({"raw_usage", "sub_usages", "metadata", "agent"})
+_CHUNK_KEYS = frozenset({"usage", "choices", "id", "object", "created", "model", "system_fingerprint", "service_tier"}) | _PROVIDER_METADATA_KEYS
 _COMPLETION_OBJECTS = ("chat.completion.chunk", "chat.completion")
 _TOKEN_COUNT_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _CREDIT_KEYS = ("credit", "points_consumed")
@@ -584,12 +586,16 @@ def _with_usage(item: dict, text: str, usage: dict) -> tuple[dict, str]:
 def _normalize_usage_trailer(item: dict) -> dict:
     # Supplier trailers can name the counts raw_usage. Keep validating the
     # exact same fields and count types as a normal usage-only chunk.
-    if "raw_usage" not in item or item.get("choices", []) != []:
+    if "usage" in item or "raw_usage" not in item or item.get("choices", []) != []:
         return item
-    if not _has_valid_usage(item["raw_usage"]) or ("usage" in item and not _has_valid_usage(item["usage"])):
+    raw = item["raw_usage"]
+    if isinstance(raw, dict) and raw.keys() == {"data"}:
+        raw = raw["data"]
+    if not _has_valid_usage(raw):
         return item
     result = dict(item)
-    result["usage"] = {**result.pop("raw_usage"), **item.get("usage", {})}
+    result.pop("raw_usage")
+    result["usage"] = raw
     return result
 
 
@@ -609,12 +615,17 @@ def _completion_choice(item: dict) -> dict | None:
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
     choice = choices[0]
-    # An empty delta can terminate a chunk. There is no QwenWork SSE fixture
-    # establishing how to handle a full message (alone or alongside a delta).
-    if not isinstance(choice.get("delta"), dict) or choice.get("message") is not None:
+    # Some QwenWork models emit the terminal choice without a delta object.
+    if choice.get("message") is not None:
         return None
+    delta = choice.get("delta")
     finish = choice.get("finish_reason")
-    return choice if finish is None or isinstance(finish, str) else None
+    if finish is not None and not isinstance(finish, str):
+        return None
+    if delta is None:
+        index = choice.get("index")
+        return choice if type(index) is int and index >= 0 and finish else None
+    return choice if isinstance(delta, dict) else None
 
 
 def unwrap_sse_payload(raw: str, *, check_error: bool = True) -> list[str]:
@@ -702,7 +713,8 @@ async def _read_sse(response: httpx.Response, secrets: tuple[str, ...], *,
                 item, inner = _with_usage(item, inner, _clean_usage(item["usage"]))
                 yield _SSEChunk(item, inner, None)
                 continue
-            if item.get("choices") == [] and "usage" not in item and item.keys() <= _CHUNK_KEYS:
+            if (item.get("choices") == [] and not item.keys() & {"usage", "raw_usage"}
+                    and item.keys() <= _CHUNK_KEYS):
                 continue
             choice = _completion_choice(item)
             # [DONE] closes the completion, not the transport. Trailers may
@@ -713,7 +725,7 @@ async def _read_sse(response: httpx.Response, secrets: tuple[str, ...], *,
             outer_usage = outer_usage if isinstance(outer_usage, dict) else {}
             inner_usage = item.get("usage")
             inner_usage = inner_usage if isinstance(inner_usage, dict) else {}
-            delta = choice["delta"]
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
             has_output = bool(delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"))
             finish = choice.get("finish_reason")
             usage = {}
