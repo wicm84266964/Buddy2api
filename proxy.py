@@ -12,9 +12,11 @@ proxy.py — 请求代理转发
 
 import asyncio
 import json
+import math
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Optional
 
 import httpx
@@ -185,13 +187,64 @@ def _apply_account_rule(account_id: int, status: int, detail, body: dict | None 
     action, client_status, client_detail, failure = ruled
     if action == "expire":
         auth_manager.mark_account_failure(account_id, 401)
-    elif action == "rotate":
+    elif action == "rotate" and not workbuddy_outbound.is_model_rate_limit(status, detail):
         # A quota envelope (6004) tells us when the window rolls over; feeding
         # that in stops the gateway from re-trying a drained account every 30s.
         auth_manager.mark_account_failure(
             account_id, 429, cooldown_hint=workbuddy_outbound.quota_reset_seconds(detail)
         )
     return action, client_status, client_detail, failure
+
+
+def _remember_model_limit(channel: str, account: dict, body: dict, status: int,
+                          detail: dict, response: httpx.Response) -> dict:
+    if not workbuddy_outbound.is_model_rate_limit(status, detail):
+        return detail
+    floor = workbuddy_outbound.retry_after_seconds(response.headers.get("Retry-After"))
+    reset = workbuddy_outbound.quota_reset_seconds(detail) or 0.0
+    auth_manager.mark_model_rate_limit(channel, account["id"], body["model"], max(floor, reset))
+    # SSE failover reads the status from the nested object. Preserve the
+    # Tencent envelope (including code and message) as well.
+    error = detail.get("error")
+    error = error if isinstance(error, dict) else {}
+    return {**detail, "error": {"message": detail.get("msg") or detail.get("message"),
+                                **error, "status": 429}}
+
+
+def _model_cooldown_detail(remaining: float) -> dict:
+    seconds = math.ceil(remaining)
+    return {"error": {"status": 429, "type": "rate_limit_error", "code": "model_cooldown",
+                      "message": f"Upstream model is cooling down. Retry in {seconds} seconds."}}
+
+
+async def _pick_for_model(tried_ids: set[int], channel: str, model: str):
+    blocked = auth_manager.model_cooldowns(channel, model)
+    pinned = auth_manager.pinned_for(channel)
+    if pinned is not None:
+        aid = int(pinned["id"])
+        blocked = {aid: blocked[aid]} if aid in blocked and aid not in tried_ids else {}
+    account = await auth_manager.pick_account_with_fallback(tried_ids | blocked.keys(), provider=channel)
+    return account, min(blocked.values(), default=0.0)
+
+
+# A private collector result tag, not part of the public error envelope.
+_LOCAL_MODEL_COOLDOWN = object()
+
+
+class _ModelCoolingDown(Exception):
+    def __init__(self, remaining: float):
+        self.detail = _model_cooldown_detail(remaining)
+
+
+@asynccontextmanager
+async def _model_slot(channel: str, account: dict, model: str):
+    async with rate_limiter.account_slot(account):
+        # A different request may observe a 429 while this one waits for the
+        # existing per-account slot. Recheck before sending anything upstream.
+        remaining = auth_manager.model_cooldown_remaining(channel, account["id"], model)
+        if remaining:
+            raise _ModelCoolingDown(remaining)
+        yield
 
 
 def _format_httpx_error(exc: BaseException) -> str:
@@ -1081,8 +1134,10 @@ async def _json_chat_with_stall_retry(
 
     attempt = 0
     while attempt < _failover_cap():
-        account = await auth_manager.pick_account_with_fallback(tried_ids, provider=provider)
+        account, remaining = await _pick_for_model(tried_ids, provider, body["model"])
         if not account:
+            if remaining and last_error is None:
+                last_error = ("error", (429, _model_cooldown_detail(remaining)))
             break
         if account["id"] in tried_ids:
             # The picker is supposed to honour `tried_ids`; if it hands back an
@@ -1120,10 +1175,10 @@ async def _json_chat_with_stall_retry(
                     retry_result = await _collect_stream(
                         url, headers, retry_body, account, api_key_info, model_name, retry_t0
                     )
-                    if retry_result[0] == "error":
+                    if retry_result[0] in ("error", _LOCAL_MODEL_COOLDOWN):
                         status, detail = retry_result[1]
                         if _context_account_rule(status, detail, body):
-                            return retry_result
+                            return ("error", (status, detail))
                         if status in (429, 503):
                             result = retry_result
                     if retry_result[0] == "json":
@@ -1136,10 +1191,10 @@ async def _json_chat_with_stall_retry(
                 auth_manager.mark_account_success(account["id"])
                 return result
 
-        last_error = result
-        err_status = result[1][0]
-        detail = result[1][1]
-        ruled = _apply_account_rule(account["id"], err_status, detail, body)
+        local_model_cooldown = result[0] is _LOCAL_MODEL_COOLDOWN
+        err_status, detail = result[1]
+        result = last_error = ("error", (err_status, detail))
+        ruled = None if local_model_cooldown else _apply_account_rule(account["id"], err_status, detail, body)
         if ruled is not None:
             action, client_status, client_detail, failure = ruled
             last_error = ("error", (client_status, client_detail))
@@ -1159,7 +1214,8 @@ async def _json_chat_with_stall_retry(
             await _retry_delay(attempt)
             attempt += 1
             continue
-        auth_manager.mark_account_failure(account["id"], err_status)
+        if not local_model_cooldown:
+            auth_manager.mark_account_failure(account["id"], err_status)
         will_retry = _is_retryable_status(err_status) and attempt < _failover_cap() - 1
         error_message = detail
         if isinstance(detail, dict):
@@ -1344,8 +1400,12 @@ async def _stream_upstream(
 
     attempt = 0
     while attempt < _failover_cap():
-        account = await auth_manager.pick_account_with_fallback(tried_ids, provider=provider)
+        account, remaining = await _pick_for_model(tried_ids, provider, body["model"])
         if not account:
+            if remaining and last_account is None:
+                yield _json_sse_event(_model_cooldown_detail(remaining))
+                yield b"data: [DONE]\n\n"
+                return
             break
         if account["id"] in tried_ids:
             # See the note in the non-stream loop: never burn the cap re-trying an
@@ -1399,12 +1459,15 @@ async def _stream_upstream(
                 write=30,
                 pool=10,
             )
-            async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
+            async with _model_slot(provider, account, body["model"]), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
                 async with client.stream("POST", url, headers=headers, json=body) as response:
                     if response.status_code != 200:
                         raw_error = await response.aread()
                         failure, http_msg = _classify_http_status(response.status_code, raw_error)
-                        parsed = _safe_err(raw_error, response.status_code)
+                        parsed = _remember_model_limit(
+                            provider, account, body, response.status_code,
+                            _safe_err(raw_error, response.status_code), response,
+                        )
                         ruled = _apply_account_rule(account["id"], response.status_code, parsed, body)
                         if ruled is not None:
                             action, client_status, client_detail, ruled_failure = ruled
@@ -1501,6 +1564,12 @@ async def _stream_upstream(
                             stop_reading = True
                         if stop_reading:
                             break
+        except _ModelCoolingDown as exc:
+            last_error_event = exc.detail
+            last_status = 429
+            last_failure = FAILURE_UPSTREAM_HTTP
+            attempt += 1
+            continue
         except httpx.HTTPError as exc:
             failure = FAILURE_UPSTREAM_DISCONNECT
             http_msg = _format_httpx_error(exc)
@@ -1576,7 +1645,12 @@ async def _stream_upstream(
             last_error_event = observer.upstream_error_event
             last_status = wire_status
             last_failure = failure
-            auth_manager.mark_account_failure(account["id"], wire_status)
+            if workbuddy_outbound.is_model_rate_limit(wire_status, upstream_detail):
+                last_error_event = _remember_model_limit(
+                    provider, account, body, wire_status, upstream_detail, response,
+                )
+            else:
+                auth_manager.mark_account_failure(account["id"], wire_status)
             if not output_started and attempt < _failover_cap() - 1:
                 pending_retry_log = {
                     "account": account,
@@ -1600,8 +1674,8 @@ async def _stream_upstream(
                 observer.usage.get("credit", 0),
                 failure, wire_status, _failure_log_message(failure, eof_error), t0,
             )
-            if observer.upstream_error_event is not None:
-                yield _json_sse_event(observer.upstream_error_event)
+            if last_error_event is not None:
+                yield _json_sse_event(last_error_event)
                 yield b"data: [DONE]\n\n"
             else:
                 yield _err_sse_event(eof_error.encode("utf-8"), wire_status, failure)
@@ -1696,13 +1770,15 @@ async def _collect_stream(
     finish_reason: str | None = None
     usage: dict | None = None
     seen_done = False
+    channel = account.get("provider") or "workbuddy"
 
     try:
-        async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=auth_manager.request_timeout(300)) as c:
+        async with _model_slot(channel, account, body["model"]), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=auth_manager.request_timeout(300)) as c:
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     raw = await r.aread()
-                    detail = _safe_err(raw, r.status_code)
+                    detail = _remember_model_limit(channel, account, body, r.status_code,
+                                                   _safe_err(raw, r.status_code), r)
                     return ("error", (r.status_code, detail))
 
                 async for line in _response_lines(r):
@@ -1720,7 +1796,8 @@ async def _collect_stream(
                     if not isinstance(chunk, dict):
                         continue
                     if _wire_error(chunk):
-                        return ("error", (_wire_status(chunk), chunk))
+                        status = _wire_status(chunk)
+                        return ("error", (status, _remember_model_limit(channel, account, body, status, chunk, r)))
                     model = chunk.get("model") or model
                     if chunk.get("usage"):
                         usage = chunk["usage"]
@@ -1742,6 +1819,8 @@ async def _collect_stream(
                                 slot["name"] = fn["name"]
                             if fn.get("arguments"):
                                 slot["arguments"] += fn["arguments"]
+    except _ModelCoolingDown as exc:
+        return (_LOCAL_MODEL_COOLDOWN, (429, exc.detail))
     except httpx.HTTPError as e:
         return (
             "error",

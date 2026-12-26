@@ -1,0 +1,250 @@
+"""Offline regression for #163 through the real router and WorkBuddy proxy."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from email.utils import formatdate
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+import auth_manager
+import proxy
+import rate_limiter
+import router
+import workbuddy_outbound
+
+
+HY = "hy4.1-flash"
+DS = "deepseek-v4.1-flash"
+LIMIT = {"code": 11140, "msg": "The model provider is rate-limiting requests."}
+
+
+@pytest.fixture
+def upstream(monkeypatch):
+    rows = [{"id": 1, "provider": "workbuddy", "status": "active", "priority": 100}]
+    calls = []
+    delays = []
+    now = [1000.0]
+    aliases = {"workbuddy": {"custom": HY}, "workbuddy-i": {"custom": DS}}
+    config = {"reply": LIMIT, "wire": "http", "retry_after": "90", "limited": True}
+    monkeypatch.setenv("CB_GATEWAY_PROVIDERS", "workbuddy,workbuddy-i")
+    monkeypatch.setattr(auth_manager, "_now", lambda: now[0])
+    settings = {"model_aliases": aliases, "channel_catalogs": {
+        "workbuddy": [{"id": HY}, {"id": DS}], "workbuddy-i": [{"id": DS}],
+    }}
+    monkeypatch.setattr(auth_manager.db, "get_setting", settings.get)
+    monkeypatch.setattr(auth_manager.db, "get_account_resource_cache", lambda _aid: None)
+
+    def accounts(provider=None):
+        return [row for row in rows if provider is None or row["provider"] == provider]
+
+    monkeypatch.setattr(auth_manager.db, "get_active_accounts", accounts)
+    monkeypatch.setattr(auth_manager.db, "list_accounts", accounts)
+    monkeypatch.setattr(auth_manager.db, "get_account", lambda aid: next(row for row in rows if row["id"] == aid))
+    monkeypatch.setattr(auth_manager, "backend_url", lambda _account: "http://127.0.0.1")
+
+    async def headers(account):
+        return {"X-Synthetic-Account": str(account["id"])}
+
+    async def retry_delay(attempt):
+        delays.append(attempt)
+
+    monkeypatch.setattr(auth_manager, "get_valid_headers", headers)
+    monkeypatch.setattr(proxy, "_retry_delay", retry_delay)
+    monkeypatch.setattr(proxy, "_log_request", lambda *_args, **_kwargs: None)
+
+    def handler(request):
+        aid = int(request.headers["X-Synthetic-Account"])
+        model = json.loads(request.content)["model"]
+        calls.append((aid, model))
+        if aid == 1 and model == HY and config["limited"]:
+            headers = {"Retry-After": config["retry_after"]}
+            if config["wire"] == "sse":
+                reply = config["reply"]
+                detail = {**reply, "error": {"message": "Rate limited", **reply.get("error", {}), "status": 429}}
+                return httpx.Response(200, headers=headers, text=f"data: {json.dumps(detail)}\n\n")
+            return httpx.Response(429, headers=headers, json=config["reply"])
+        return httpx.Response(200, text=(
+            'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            'data: [DONE]\n\n'
+        ))
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda **kw: client(
+        **kw, transport=httpx.MockTransport(handler), trust_env=False,
+    ))
+
+    async def chat(name, *, stream=False):
+        payload = {"model": name, "stream": stream, "messages": [{"role": "user", "content": "test"}]}
+        kind, data = await router.chat_after_name(name, payload, None)
+        if kind == "stream":
+            events = [json.loads(line[5:]) async for chunk in data for line in chunk.decode().splitlines()
+                      if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+            if any(event.get("choices") for event in events):
+                return 200, events
+            event = events[0]
+            return event.get("error", {}).get("status", 429 if event.get("code") == 11140 else None), event
+        return (200, data) if kind == "json" else data
+
+    return chat, rows, calls, delays, now, aliases, config
+
+
+@pytest.mark.parametrize("cross", ["0", "1"])
+@pytest.mark.parametrize("mode", ["json", "stream", "sse"])
+def test_model_limit_does_not_return_503_for_other_model(upstream, monkeypatch, cross, mode):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", cross)
+    chat, rows, calls, _, now, aliases, config = upstream
+    config["wire"] = "sse" if mode == "sse" else "http"
+
+    async def scenario():
+        assert (await chat(HY, stream=mode != "json"))[0] == 429
+        assert (await chat(DS))[0] == 200, "HY 429 must not produce a cross-model 503 on the same account"
+        assert calls == [(1, HY), (1, DS)]
+        assert not auth_manager.account_is_cooling_down(1)
+
+        # A new name for the same wire model, even after DS succeeded and the
+        # normal 30s backoff elapsed, must not retry before Retry-After expires.
+        aliases["workbuddy"]["new-alias"] = HY
+        now[0] += 89
+        assert (await chat("new-alias"))[0] == 429
+        assert calls == [(1, HY), (1, DS)]
+        rows.append({"id": 2, "provider": "workbuddy", "status": "active"})
+        assert (await chat("new-alias"))[0] == 200
+        assert calls[-1] == (2, HY)
+        config["limited"] = False
+        now[0] += 1
+        assert (await chat("new-alias"))[0] == 200
+        assert calls[-1] == (1, HY)
+
+    asyncio.run(scenario())
+
+
+def test_custom_name_only_skips_the_limited_wire_model(upstream, monkeypatch):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1")
+    chat, rows, calls, _, _, aliases, _ = upstream
+    rows.append({"id": 2, "provider": "workbuddy-i", "status": "active"})
+
+    async def scenario():
+        assert (await chat("custom"))[0] == 200
+        assert calls == [(1, HY), (2, DS)]
+        assert (await chat("custom"))[0] == 200
+        assert calls == [(1, HY), (2, DS), (2, DS)]
+        aliases["workbuddy"]["custom"] = DS
+        assert (await chat("custom"))[0] == 200
+        assert calls[-1] == (1, DS)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reply", [
+    {"code": 11140, "msg": "Account rate limit exceeded."},
+    {"error": {"message": "Too many requests", "type": "rate_limit_error"}},
+    {"code": 6004, "msg": "Account quota exhausted."},
+])
+def test_ambiguous_or_account_429_keeps_account_cooldown(upstream, monkeypatch, reply):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    chat, _, calls, delays, _, _, config = upstream
+    config["reply"] = reply
+
+    async def scenario():
+        status, detail = await chat(HY)
+        assert status == 429 and detail
+        assert auth_manager.account_is_cooling_down(1)
+        assert (await chat(DS))[0] == 503
+        assert calls == [(1, HY)]
+        assert delays == [0]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("wire", ["http", "sse"])
+def test_upstream_model_cooldown_code_keeps_account_backoff(upstream, monkeypatch, wire):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    chat, _, calls, _, _, _, config = upstream
+    config.update(wire=wire, reply={"error": {"code": "model_cooldown", "message": "Too many requests"}})
+
+    async def scenario():
+        status, detail = await chat(HY)
+        assert status == 429 and detail["error"]["code"] == "model_cooldown"
+        assert auth_manager.account_is_cooling_down(1)
+        assert auth_manager.model_cooldowns("workbuddy", HY) == {}
+        assert (await chat(DS))[0] == 503
+        assert calls == [(1, HY)]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("header, seconds", [
+    (formatdate(1_800_000_000 + 7200, usegmt=True), 7200),
+    ("9" * 512, 30),  # converts to infinity as a float
+    ("NaN", 30),
+    (formatdate(1_800_000_000 - 60, usegmt=True), 30),
+])
+def test_retry_after_header_sets_finite_cooldown(upstream, monkeypatch, header, seconds):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    monkeypatch.setattr(workbuddy_outbound, "time", SimpleNamespace(time=lambda: 1_800_000_000))
+    chat, _, calls, _, now, _, config = upstream
+    config["retry_after"] = header
+
+    async def scenario():
+        assert (await chat(HY))[0] == 429
+        status, detail = await chat(HY)
+        assert (status, detail["error"]["code"]) == (429, "model_cooldown")
+        assert detail["error"]["message"].endswith(f"Retry in {seconds} seconds.")
+        now[0] += seconds - 1
+        config["limited"] = False
+        assert (await chat(HY))[0] == 429
+        assert calls == [(1, HY)]
+        now[0] += 1
+        assert (await chat(HY))[0] == 200
+
+    asyncio.run(scenario())
+
+
+def test_invalid_retry_after_does_not_shorten_saved_floor(upstream):
+    _, _, _, _, now, _, _ = upstream
+    auth_manager.mark_model_rate_limit("workbuddy", 1, HY, 600.0)
+    now[0] += 1
+    auth_manager.mark_model_rate_limit("workbuddy", 1, HY, workbuddy_outbound.retry_after_seconds("9" * 512))
+    assert auth_manager.model_cooldown_remaining("workbuddy", 1, HY) == 599.0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_model_cooldown_entered_while_waiting_for_account_slot(upstream, monkeypatch, stream):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    chat, rows, calls, _, _, _, _ = upstream
+    monkeypatch.setattr(rate_limiter, "settings", lambda: {
+        **rate_limiter.DEFAULT_SETTINGS, "rate_limit_max_concurrent": 1,
+    })
+    real_slot = rate_limiter.account_slot
+
+    async def scenario():
+        queued = asyncio.Event()
+
+        @asynccontextmanager
+        async def observe_slot(account):
+            # The task cannot yield until the real limiter enqueues it and waits.
+            queued.set()
+            async with real_slot(account):
+                yield
+
+        monkeypatch.setattr(rate_limiter, "account_slot", observe_slot)
+        async with real_slot(rows[0]):
+            task = asyncio.create_task(chat(HY, stream=stream))
+            await asyncio.wait_for(queued.wait(), timeout=2)
+            # Simulate the 429 recorded by the request still holding this slot.
+            auth_manager.mark_model_rate_limit("workbuddy", 1, HY, 90.0)
+
+        status, detail = await asyncio.wait_for(task, timeout=2)
+        assert status == 429
+        assert detail == {"error": {"status": 429, "type": "rate_limit_error", "code": "model_cooldown",
+                                    "message": "Upstream model is cooling down. Retry in 90 seconds."}}
+        assert calls == []
+        assert not auth_manager.account_is_cooling_down(1)
+        assert auth_manager.model_cooldown_remaining("workbuddy", 1, HY) == 90.0
+        assert (await chat(DS, stream=stream))[0] == 200
+        assert calls == [(1, DS)]
+
+    asyncio.run(scenario())
