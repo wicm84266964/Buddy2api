@@ -41,6 +41,9 @@ from providers.qwenwork.constants import (
     USER_AGENT,
 )
 from providers.qwenwork.token import is_token_expired, refresh_account
+_ACCOUNT_RETRYABLE_STATUS = {401, 402, 403, 429, 503}
+# HTTP 400 is eligible only when _invalid_input recognizes a balance/quota code.
+_RETRYABLE_STATUS = RETRYABLE_STATUS | {400, 401, 402, 403}
 
 
 def translate_model(model: str) -> str:
@@ -407,8 +410,8 @@ def _error_detail(raw, *, status: int | None = None, secrets: tuple[str, ...] = 
     status = status or next((value for obj in (outer, body, nested or {})
                              for key in ("statusCodeValue", "status", "status_code", "statusCode", "code")
                              if (value := _error_status(obj.get(key)))), None)
-    request_error = any(value in _REQUEST_ERROR_CODES or value.startswith("invalid_")
-                        for value in (code, kind))
+    request_error = any(value in _REQUEST_ERROR_CODES or value in _GENERIC_AUTH_LABELS
+                        or value.startswith("invalid_") for value in (code, kind))
     if status is None and nested is None and not request_error and "server_error" not in (code, kind):
         return None
     if status is None:
@@ -432,18 +435,24 @@ def _error_detail(raw, *, status: int | None = None, secrets: tuple[str, ...] = 
     return status, {"error": error}
 
 
-# Keep QwenWork account failover aligned with the router/Qoder request-error
-# classification. These errors describe the request, not the account, even when
-# an upstream incorrectly reports them with a retryable HTTP status.
+# Keep wire status inference separate from the failover decision: these legacy
+# labels can imply HTTP 400 when there is no status, but do not veto HTTP 500.
+_GENERIC_AUTH_LABELS = {"authentication_error", "permission_error", "invalid_api_key", "permission_denied"}
 _REQUEST_ERROR_CODES = frozenset({
-    "invalid_request_error", "authentication_error", "permission_error",
-    "invalid_prompt", "invalid_api_key", "permission_denied",
-    "invalid_parameter", "missing_required_parameter", "unsupported_parameter",
+    "invalid_request_error", "invalid_prompt",
+    "invalid_parameter", "missing_required_parameter", "unsupported_parameter", "context_length_exceeded",
     "invalid_image", "invalid_image_format", "invalid_base64_image",
     "invalid_image_url", "image_too_large", "image_too_small", "image_parse_error",
     "image_content_policy_violation", "invalid_image_mode", "image_file_too_large",
     "unsupported_image_media_type", "empty_image_file", "failed_to_download_image",
     "image_file_not_found",
+})
+# Mirror the router's explicit balance/quota codes, not generic error labels or
+# free-form messages. Keep the dependency out of the provider registry imports.
+_BALANCE_QUOTA_CODES = frozenset({
+    "insufficient_balance", "balance_insufficient", "balance_exhausted",
+    "payment_required", "billing_hard_limit_reached",
+    "insufficient_quota", "quota_exceeded", "quota_exhausted", "out_of_quota",
 })
 
 
@@ -451,7 +460,19 @@ def _invalid_input(detail: dict) -> bool:
     error = detail.get("error") if isinstance(detail, dict) else None
     if not isinstance(error, dict):
         return False
-    return any(error.get(key) in _REQUEST_ERROR_CODES for key in ("code", "type"))
+    status = error.get("status")
+    code, kind = (str(error.get(key) or "").strip().lower() for key in ("code", "type"))
+    if status == 503 and (code in _REQUEST_ERROR_CODES or code.startswith("invalid_image")):
+        return True
+    if status in _ACCOUNT_RETRYABLE_STATUS:
+        return False
+    if status == 400 and code in _BALANCE_QUOTA_CODES:
+        return False
+    if status in (400, 413, 422):
+        return True
+    if status != 500 and (code in _GENERIC_AUTH_LABELS or kind in _GENERIC_AUTH_LABELS):
+        return True
+    return any(value in _REQUEST_ERROR_CODES for value in (code, kind))
 
 
 def envelope_error(raw: str) -> str | None:
@@ -621,7 +642,8 @@ async def _pick(tried: set[int]) -> dict | None:
             account = await refresh_account(account)
         except Exception:
             account = None
-    if account:
+    if account or auth_manager.pinned_for(CHANNEL_ID) is not None:
+        # A router hop must not fall through to a different expired account.
         return account
     expired = [
         row
@@ -770,7 +792,7 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
                 invalid_input = _invalid_input(detail)
                 if not invalid_input:
                     auth_manager.mark_account_failure(account_id, status)
-                retry = status in RETRYABLE_STATUS and not invalid_input and not output_started
+                retry = status in _RETRYABLE_STATUS and not invalid_input and not output_started
                 retrying = retry and attempt < max_attempts - 1
                 _log(api_key_info, account, model_name, False, 0, 0, 0,
                      "retry" if retrying else "error", status, detail["error"]["message"], t0,
@@ -919,7 +941,7 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                 invalid_input = _invalid_input(last_detail)
                 if not invalid_input:
                     auth_manager.mark_account_failure(account["id"], status)
-                retry = status in RETRYABLE_STATUS and not invalid_input and not output_started
+                retry = status in _RETRYABLE_STATUS and not invalid_input and not output_started
                 if not retry:
                     _log(api_key_info, account, model_name, True, *token_counts(usage), "error",
                          status, last_detail["error"]["message"], t0, usage=usage)

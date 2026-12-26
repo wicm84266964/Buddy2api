@@ -44,7 +44,7 @@ class QoderChatError(RuntimeError):
 _REQUEST_ERROR_CODES = (
     "invalid_request_error", "authentication_error", "permission_error",
     "invalid_prompt", "invalid_api_key", "permission_denied",
-    "invalid_parameter", "missing_required_parameter", "unsupported_parameter",
+    "invalid_parameter", "missing_required_parameter", "unsupported_parameter", "context_length_exceeded",
     "invalid_image", "invalid_image_format", "invalid_base64_image",
     "invalid_image_url", "image_too_large", "image_too_small", "image_parse_error",
     "image_content_policy_violation", "invalid_image_mode", "image_file_too_large",
@@ -116,10 +116,20 @@ def _error_detail(raw, *, status: int | None = None, secrets: tuple[str, ...] = 
                              if (value := _error_status(obj.get(key)))), None)
     request_error = any(value in _REQUEST_ERROR_CODES or value.startswith("invalid_")
                         for value in (code, kind))
-    if status is None and nested is None and not request_error and "server_error" not in (code, kind):
+    # The pricing marker is a Qoder account-balance refusal only on HTTP 400.
+    # Never let it override an explicit request error or expose the raw URL.
+    if status == 400 and isinstance(raw, (str, bytes)):
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+        if is_quota_refusal(text):
+            if not request_error:
+                code = "112"
+            elif code in QUOTA_REFUSAL_CODES:
+                # An explicit request-error type takes precedence over the balance code.
+                code = kind
+    if status is None and nested is None and not request_error and code not in QUOTA_REFUSAL_CODES and "server_error" not in (code, kind):
         return None
     if status is None:
-        status = 400 if request_error else 500
+        status = 402 if code in QUOTA_REFUSAL_CODES else (400 if request_error else 500)
     message = field("message", 240)
     if not message:
         plain = next((value for value in (inner, body.get("error"), outer.get("error"), raw)
@@ -141,7 +151,22 @@ def _error_detail(raw, *, status: int | None = None, secrets: tuple[str, ...] = 
 
 def _invalid_input(detail: dict) -> bool:
     error = detail["error"]
-    return error.get("status") in (400, 422) or any(
+    status = error.get("status")
+    code = str(error.get("code") or "").strip().lower()
+    if status == 503 and (code.startswith("invalid_image") or (
+        code in _REQUEST_ERROR_CODES and code not in {
+            "authentication_error", "permission_error", "invalid_api_key", "permission_denied",
+        }
+    )):
+        return True
+    # Quota refusal is an account condition even though Qoder reports it as 400.
+    if error.get("code") in QUOTA_REFUSAL_CODES:
+        return False
+    # These statuses describe a reusable account/upstream condition. Keep them
+    # retryable even when the upstream uses an authentication-style error code.
+    if status in (401, 402, 403, 429, 503):
+        return False
+    return status in (400, 413, 422) or any(
         error.get(key) in _REQUEST_ERROR_CODES for key in ("code", "type")
     )
 
@@ -648,7 +673,15 @@ def is_quota_refusal(body: str) -> bool:
         return False
     if not isinstance(payload, dict):
         return False
+    error = payload.get("error")
+    if isinstance(error, dict):
+        payload = error
     return str(payload.get("code") or "") in QUOTA_REFUSAL_CODES
+
+
+def _is_quota_error(detail: dict) -> bool:
+    error = detail["error"]
+    return error.get("status") in (400, 402) and error.get("code") in QUOTA_REFUSAL_CODES
 
 
 # How long the live quota read triggered by an upstream refusal may take before
@@ -756,10 +789,7 @@ async def _stream(channel: str, raw: str, model: str, api_key_info, model_name, 
                             terminal = _invalid_input(last_detail)
                             if not terminal:
                                 auth_manager.mark_account_failure(account_id, status)
-                            # A quota refusal still informs the cached balance, but
-                            # HTTP 400 does not trigger cooldown or another attempt.
-                            if (status == 400 and last_detail["error"].get("code") not in _REQUEST_ERROR_CODES
-                                    and is_quota_refusal(raw_error.decode("utf-8", errors="replace"))):
+                            if not terminal and _is_quota_error(last_detail):
                                 await mark_quota_exhausted(channel, account)
                             _log(channel, api_key_info, account, shown, "error", status,
                                  last_detail["error"]["message"], started, 0, stream=client_stream)
@@ -792,6 +822,9 @@ async def _stream(channel: str, raw: str, model: str, api_key_info, model_name, 
                                             buffered.append(chunk)
                             except QoderChatError as exc:
                                 last_detail = exc.detail
+                                if _is_quota_error(last_detail):
+                                    await mark_quota_exhausted(channel, account)
+                                    auth_manager.mark_account_failure(account_id, 402)
                                 terminal = _invalid_input(last_detail) or output_started
                                 if not terminal and exc.detail["error"].get("message") == "Malformed upstream stream":
                                     auth_manager.mark_account_failure(account_id, exc.status)

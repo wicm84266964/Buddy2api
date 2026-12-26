@@ -6,8 +6,10 @@ import copy
 from contextlib import nullcontext
 import json
 import os
+import re
 from typing import Optional
 
+import httpx
 from fastapi import HTTPException
 
 import auth_manager
@@ -462,7 +464,13 @@ async def _rewrite_stream_model_chunks(stream, original: str):
         if not isinstance(chunk, (bytes, bytearray, str)):
             yield chunk
             continue
-        text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else chunk
+        try:
+            text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else chunk
+        except UnicodeDecodeError:
+            # A transport chunk can split a UTF-8 character. Forward it as-is
+            # rather than corrupting the bytes or aborting the committed stream.
+            yield chunk
+            continue
         rewritten = []
         for line in text.splitlines(keepends=True):
             raw = line[:-1] if line.endswith("\n") else line
@@ -510,70 +518,213 @@ def _cross_channel_failover_enabled() -> bool:
     ).strip().lower() not in ("0", "false", "no", "off")
 
 
-def _error_code(detail):
-    error = detail.get("error") if isinstance(detail, dict) else None
-    return error.get("code") if isinstance(error, dict) else None
-
-
-_RESPONSES_RETRYABLE_STATUSES = (429, 500, 502, 503, 504)
-_RESPONSES_RETRYABLE_ERRORS = (
-    "local_rate_limit", "rate_limit_error", "rate_limit_exceeded",
-    "channel_unavailable", "upstream_error", "upstream_timeout",
-)
-_RESPONSES_REQUEST_ERRORS = (
-    "invalid_request_error", "authentication_error", "permission_error",
-    "invalid_prompt", "invalid_api_key", "permission_denied",
+_RETRYABLE_STATUSES = (401, 403, 408, 429, 500, 502, 503, 504)
+_RETRYABLE_ERRORS = {
+    **dict.fromkeys(("auth_error", "authentication_error", "unauthorized", "invalid_api_key",
+                     "invalid_token", "token_expired", "account_expired", "account_error"), 401),
+    **dict.fromkeys(("forbidden", "permission_error", "permission_denied", "account_disabled",
+                     "account_suspended", "account_deactivated"), 403),
+    **dict.fromkeys(("insufficient_balance", "balance_insufficient", "balance_exhausted",
+                     "payment_required", "billing_hard_limit_reached"), 402),
+    **dict.fromkeys(("insufficient_quota", "quota_exceeded", "quota_exhausted", "out_of_quota",
+                     "rate_limit_error", "rate_limit_exceeded", "too_many_requests"), 429),
+    **dict.fromkeys(("channel_unavailable", "account_unavailable"), 503),
+    **dict.fromkeys(("timeout", "upstream_timeout"), 504),
+    "upstream_error": 502,
+}
+_GENERIC_ERROR_LABELS = {
+    "invalid_api_key", "authentication_error", "permission_error", "permission_denied", "upstream_error",
+}
+_REQUEST_ERRORS = (
+    "invalid_request_error", "invalid_prompt", "context_length_exceeded",
     "invalid_parameter", "missing_required_parameter", "unsupported_parameter",
-    "invalid_image", "invalid_image_format", "invalid_base64_image",
-    "invalid_image_url", "image_too_large", "image_too_small", "image_parse_error",
-    "image_content_policy_violation", "invalid_image_mode", "image_file_too_large",
-    "unsupported_image_media_type", "empty_image_file", "failed_to_download_image",
-    "image_file_not_found",
+    "invalid_base64_image", "image_too_large", "image_too_small", "image_parse_error",
+    "image_content_policy_violation", "image_file_too_large", "unsupported_image_media_type",
+    "empty_image_file", "failed_to_download_image", "image_file_not_found",
 )
 
 
-def _error_code_and_type(detail):
-    error = detail.get("error") if isinstance(detail, dict) else None
-    return (error.get("code"), error.get("type")) if isinstance(error, dict) else (None, None)
+def _error_fields(detail) -> dict:
+    if not isinstance(detail, dict):
+        return {}
+    error = detail.get("error")
+    return error if isinstance(error, dict) else detail
 
 
-def _qoder_request_rejected(channel, status, detail) -> bool:
-    return channel in {"qoder", "qoder-i"} and (
-        status in (400, 422) or any(value in _RESPONSES_REQUEST_ERRORS for value in _error_code_and_type(detail))
+def _http_error_status(value) -> int | None:
+    if isinstance(value, str) and len(value) == 3 and value.isascii() and value.isdigit():
+        value = int(value)
+    return value if isinstance(value, int) and 400 <= value <= 599 else None
+
+
+def _is_request_error(value: str) -> bool:
+    return value in _REQUEST_ERRORS or value.startswith("invalid_image")
+
+
+def _classify_error(status, detail, *, channel=None) -> tuple[int, bool]:
+    """Return the reported (or inferred) HTTP status and whether to try another hop."""
+    outer = detail if isinstance(detail, dict) else {}
+    error = _error_fields(detail)
+    code = str(error.get("code") or "").strip().lower()
+    kind = str(error.get("type") or "").strip().lower()
+    code_status = _http_error_status(code)
+    status = (_http_error_status(status) or _http_error_status(error.get("status"))
+              or _http_error_status(error.get("status_code"))
+              or _http_error_status(outer.get("status")) or _http_error_status(outer.get("status_code"))
+              or code_status)
+    if "local_rate_limit" in (code, kind):
+        return 429, True
+    # A provider can wrap a deterministic request rejection in a 503. Only
+    # an explicit request code, not a generic error type, vetoes this retry.
+    if status == 503 and _is_request_error(code):
+        return status, False
+    # Provider HTTP throttling/unavailability is otherwise authoritative even when its
+    # body uses a generic request-error label. Gateway key checks are pre-dispatch.
+    if status == 400 and code == "112" and channel in {"qoder", "qoder-i"}:
+        return status, True
+    if status in (401, 402, 403, 429, 503):
+        return status, True
+    if _is_request_error(code) and code != "invalid_request_error":
+        return status or 400, False
+    if code in _RETRYABLE_ERRORS and code not in _GENERIC_ERROR_LABELS:
+        return status or _RETRYABLE_ERRORS[code], True
+    if _is_request_error(code) or _is_request_error(kind):
+        return status or 400, False
+    # WorkBuddy treats an otherwise ordinary 409/425 response as a transient
+    # account hop failure. Keep this channel-specific so the shared Responses
+    # classifier does not make the same statuses retryable for other providers.
+    if channel in {"workbuddy", "workbuddy-i"} and status in (409, 425):
+        return status, True
+    if status is not None:
+        return status, status in _RETRYABLE_STATUSES
+    for value in (code, kind):
+        if value in _RETRYABLE_ERRORS:
+            return _RETRYABLE_ERRORS[value], True
+    return 502, True
+
+
+def _responses_error_is_retryable(status, detail, *, channel=None) -> bool:
+    return _classify_error(status, detail, channel=channel)[1]
+
+
+_STREAM_PEEK_CHUNKS = 8
+_STREAM_PEEK_BYTES = 1024 * 1024
+_SSE_LINE_END = re.compile(rb"\r\n|[\r\n]")
+
+
+def _has_function_output(function) -> bool:
+    return isinstance(function, dict) and bool(function.get("name") or function.get("arguments"))
+
+
+def _has_tool_output(calls) -> bool:
+    return isinstance(calls, list) and any(
+        isinstance(call, dict) and (call.get("id") or _has_function_output(call.get("function")))
+        for call in calls
     )
 
 
-def _responses_error_is_retryable(status, detail) -> bool:
-    code, kind = _error_code_and_type(detail)
-    # Explicit request errors outrank generic upstream labels. Likewise, a
-    # reported client rejection must not be retried just because it is upstream.
-    if code in _RESPONSES_REQUEST_ERRORS or kind in _RESPONSES_REQUEST_ERRORS:
+def _has_stream_output(frame: dict) -> bool:
+    fields = ("content", "reasoning_content", "reasoning", "refusal", "audio")
+    choices = frame.get("choices")
+    if not isinstance(choices, list):
         return False
-    if isinstance(status, int) and 400 <= status < 500:
-        return status == 429
-    return (status in _RESPONSES_RETRYABLE_STATUSES
-            or code in _RESPONSES_RETRYABLE_ERRORS or kind in _RESPONSES_RETRYABLE_ERRORS)
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        # A content filter or length limit is a legitimate protocol outcome,
+        # even if it prevented all tokens from being emitted.
+        if choice.get("finish_reason") in ("content_filter", "length") or choice.get("text"):
+            return True
+        for message in (choice.get("delta"), choice.get("message")):
+            if isinstance(message, dict) and (
+                any(message.get(field) for field in fields)
+                or _has_tool_output(message.get("tool_calls"))
+                or _has_function_output(message.get("function_call"))
+            ):
+                return True
+    return False
 
 
 async def _peek_stream(stream) -> tuple[bool, dict | None, list, object]:
-    """Peek the first chunk, preserving any structured error for failover."""
+    """Look through a bounded prelude, committing to this hop at the first output."""
     ait = stream.__aiter__()
-    try:
-        first = await ait.__anext__()
-    except StopAsyncIteration:
-        return (True, None, [], ait)
-    text = first.decode("utf-8", errors="replace") if isinstance(first, (bytes, bytearray)) else str(first)
-    for line in text.splitlines():
-        raw = line.strip()
-        if not raw.startswith("data:"):
-            continue
+    buffered = []
+    pending = b""
+    size = 0
+    event = b""
+    data_lines = []
+    trailing_cr = False
+    for _ in range(_STREAM_PEEK_CHUNKS):
         try:
-            parsed = json.loads(raw[5:])
-        except json.JSONDecodeError:
+            chunk = await ait.__anext__()
+        except StopAsyncIteration:
+            break
+        if not isinstance(chunk, (bytes, bytearray, str)):
             continue
-        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
-            return (True, parsed, [first], ait)
-    return (False, None, [first], ait)
+        data = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+        if pending and data:
+            # Keep a split data line intact when the buffered prefix is replayed.
+            previous = buffered.pop()
+            if isinstance(previous, str) and isinstance(chunk, str):
+                chunk = previous + chunk
+            else:
+                chunk = (previous.encode("utf-8") if isinstance(previous, str) else bytes(previous)) + data
+        if data:
+            buffered.append(chunk)
+        if not data:
+            continue
+        size += len(data)
+        # A CR is a complete line ending; swallow only the LF of a split CRLF.
+        incoming = data[1:] if trailing_cr and data.startswith(b"\n") else data
+        trailing_cr = data.endswith(b"\r")
+        lines = _SSE_LINE_END.split(pending + incoming)
+        pending = lines.pop()
+        for line in lines:
+            if line:
+                field, _, value = line.partition(b":")
+                if value.startswith(b" "):
+                    value = value[1:]
+                if field == b"event":
+                    event = value
+                elif field == b"data":
+                    data_lines.append(value)
+                continue
+            event_name, event = event, b""
+            if not data_lines:
+                continue
+            value = b"\n".join(data_lines)
+            multiline = len(data_lines) > 1
+            data_lines.clear()
+            if value.strip() == b"[DONE]":
+                return True, None, [], ait
+            try:
+                frame = json.loads(value)
+            except ValueError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            # An error following business output, even in this same chunk,
+            # stays on the committed hop and cannot trigger failover.
+            if _has_stream_output(frame):
+                return False, None, buffered, ait
+            error = frame.get("error")
+            if isinstance(error, dict) or (isinstance(error, str) and error):
+                detail = frame
+            elif frame.get("type") == "error" or event_name == b"error":
+                # Normalize explicitly named error events for the Responses bridge.
+                detail = {"error": frame}
+            else:
+                continue
+            # Replay a self-contained terminal stream after closing the old hop.
+            error_data = value if detail is frame and not multiline else json.dumps(detail).encode()
+            error_chunk = b"data: " + error_data + b"\n\n"
+            first = [error_chunk, b"data: [DONE]\n\n"]
+            if isinstance(chunk, str):
+                first = [item.decode("utf-8") for item in first]
+            return True, detail, first, ait
+        if size >= _STREAM_PEEK_BYTES:
+            break
+    return True, None, [], ait
 
 
 def _replay(first: list, rest, account: dict | None = None):
@@ -673,12 +824,15 @@ def account_queue(name: str | None = None, api_key_info: dict | None = None
     return rows
 
 
-def _hop_label(hop: tuple[str, dict] | None) -> str:
-    if not hop:
-        return "—"
-    channel, account = hop
-    name = account.get("name") or account.get("nickname") or account.get("id")
-    return f"{channel}/{name}"
+def _empty_stream_error(channel: str) -> dict:
+    return {"error": {"message": "Upstream stream contained no output",
+                      "type": "upstream_error", "code": "upstream_error", "channel": channel}}
+
+
+def _as_provider_error(result: tuple) -> tuple:
+    if result[0] == "json" and isinstance(result[1], dict) and result[1].get("error"):
+        return ("error", (None, result[1]))
+    return result
 
 
 def _no_account_error() -> tuple:
@@ -754,9 +908,6 @@ async def _close_stream(stream, account: dict | None = None) -> None:
 async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | None,
                               queue: list[tuple[str, dict]], payload_factory=None) -> tuple:
     """Shared Chat/Responses failover; admission and daily reservation run once."""
-    # Only the Responses bridge supplies a per-hop payload factory. Keep the
-    # legacy Chat retry policy except for deterministic Qoder rejections.
-    is_responses = payload_factory is not None
     _, base = _namespaced(name)
     if not _cross_channel_failover_enabled():
         bound = BindResult(channel=queue[0][0], inner=base, original=name)
@@ -766,7 +917,25 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             # cannot guarantee a retry on the account that rejected the request.
             info["_no_context_retry"] = True
         hop_payload = payload_factory(queue[0][0], base) if payload_factory else payload
-        result = await _chat_after_bind_no_echo(bound, hop_payload, info)
+        result = _as_provider_error(await _chat_after_bind_no_echo(bound, hop_payload, info))
+        if result[0] == "error":
+            status, detail = result[1]
+            return ("error", (_classify_error(status, detail)[0], detail))
+        if result[0] == "stream":
+            stream = result[1]
+            try:
+                failed, detail, first, rest = await _peek_stream(stream)
+            except BaseException:
+                await _close_stream(stream)
+                raise
+            if failed and detail is None:
+                await _close_stream(rest)
+                return ("error", (503, _empty_stream_error(bound.channel)))
+            # The provider owns account selection here. Keep its error in the
+            # stream and do not start a second router hop.
+            if failed:
+                await _close_stream(rest)
+            result = ("stream", _replay(first, None if failed else rest))
         return await echo_original(result, name)
 
     last_error = None
@@ -777,7 +946,6 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             continue
         # One hop, one account, no pseudo-log: the walk is visible as the real
         # per-account rows the providers already write.
-        hop = _hop_label((channel, account))
         sub = BindResult(channel=channel, inner=base, original=name)
         stream = None
         try:
@@ -788,20 +956,23 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
                     # No dispatch happened. A later hop may render a smaller prompt.
                     last_error = ("error", (exc.status_code, exc.detail))
                     continue
-                result = await _chat_after_bind_no_echo(sub, hop_payload, api_key_info)
+                result = _as_provider_error(await _chat_after_bind_no_echo(sub, hop_payload, api_key_info))
                 if result[0] == "stream":
                     stream = result[1]
-                    is_error, detail, first, rest = await _peek_stream(stream)
+                    failed, detail, first, rest = await _peek_stream(stream)
         except Exception as exc:  # a broken hop must not end the walk
             if stream is not None:
                 await _close_stream(stream, account)
-            if is_responses and isinstance(exc, HTTPException):
+            if isinstance(exc, HTTPException):
                 result = ("error", (exc.status_code, exc.detail))
+            elif isinstance(exc, rate_limiter.RateLimitError):
+                result = ("error", (429, exc.payload()))
             else:
-                result = ("error", (502, {
-                    "error": {"message": "dispatch failed",
-                              "type": "upstream_error", "code": "upstream_error",
-                              "channel": channel}}))
+                timeout = isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                code = "upstream_timeout" if timeout else "upstream_error"
+                result = ("error", (504 if timeout else 502, {
+                    "error": {"message": "upstream timed out" if timeout else "dispatch failed",
+                              "type": code, "code": code, "channel": channel}}))
         except BaseException:
             if stream is not None:
                 await _close_stream(stream, account)
@@ -812,38 +983,23 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             return await echo_original(result, name)
         if kind == "error":
             status, detail = result[1]
-            if _error_code(detail) == "context_length_exceeded":
-                if status not in (429, 503):
-                    return result
-            elif (_qoder_request_rejected(channel, status, detail)
-                  or (is_responses and not _responses_error_is_retryable(status, detail))):
-                return result
-            last_error = result
-            continue
+            status, retryable = _classify_error(status, detail, channel=channel)
+            last_error = ("error", (status, detail))
+            if not retryable:
+                return last_error
         if kind == "stream":
-            if is_error:
-                if _error_code(detail) == "context_length_exceeded":
-                    return ("stream", _replay(first, rest, account))
-                status = (detail or {}).get("error", {}).get("status")
-                await _close_stream(rest, account)
-                # An empty stream is a failed hop; a terminal error frame is
-                # replayed without holding or resuming the failed upstream.
-                if detail is not None and (_qoder_request_rejected(channel, status, detail)
-                                           or (is_responses and not _responses_error_is_retryable(status, detail))):
+            if not failed:
+                auth_manager.note_dispatched_account(account)
+                return ("stream", _rewrite_stream_model(_replay(first, rest, account), name))
+            if detail is None:
+                last_error = ("error", (503, _empty_stream_error(channel)))
+            else:
+                status, retryable = _classify_error(None, detail, channel=channel)
+                if not retryable:
+                    await _close_stream(rest, account)
                     return ("stream", _replay(first, None))
-                last_error = ("error", (502, {
-                    "error": {"message": f"account '{hop}' failed",
-                              "type": "channel_unavailable", "code": "channel_unavailable",
-                              "channel": channel}}))
-                # A local queue timeout is a 429, not an upstream outage. Keep
-                # its actionable detail if every candidate is busy.
-                if status in (429, 503):
-                    last_error = ("error", (status, detail))
-                if _error_code(detail) == "local_rate_limit":
-                    last_error = ("error", (429, detail))
-                continue
-            auth_manager.note_dispatched_account(account)
-            return ("stream", _rewrite_stream_model(_replay(first, rest, account), name))
+                last_error = ("error", (status, detail))
+            await _close_stream(rest, account)
     if last_error is not None:
         return last_error
     return _no_account_error()

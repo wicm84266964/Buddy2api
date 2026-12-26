@@ -21,7 +21,56 @@ from providers.traework.store import iso_to_ms, write_refreshed_session
 
 
 class TraeWorkAuthError(RuntimeError):
-    pass
+    """A bounded, classified TraeWork authentication failure."""
+
+    def __init__(self, message: str, *, status: int | None = None, code: str | None = None,
+                 category: str = "auth", reauth: bool = False):
+        super().__init__(str(message)[:240])
+        self.status = status if type(status) is int and 400 <= status <= 599 else None
+        self.status_code = self.status
+        self.code = str(code)[:80] if code else None
+        self.category = str(category)[:40] or "auth"
+        self.reauth = bool(reauth)
+
+
+_REAUTH_CODES = frozenset({
+    "20101", "20324", "20125", "20126", "20315", "20401", "20403",
+    "invalid_token", "token_expired", "refresh_token_expired",
+    "invalid_refresh_token", "refresh_token_invalid", "device_binding_invalid",
+    "invalid_device_binding", "device_not_match",
+})
+
+
+_SAFE_CODES = {code: code for code in _REAUTH_CODES}
+_SAFE_CODES["invalidparameter"] = "InvalidParameter"
+_MISMATCH_MESSAGES = frozenset({
+    "refresh_token_client_mismatch",
+    "refresh token does not match client",
+    "refresh token does not match the client",
+    "refresh token does not match client id",
+    "refresh token and client id do not match",
+    "refresh token and client do not match",
+    "refresh token and client not match",
+    "refresh token and client mismatch",
+    "refresh token/client mismatch",
+    "refresh token does not belong to this client",
+})
+
+
+def _safe_code(value) -> str | None:
+    if type(value) not in (str, int):
+        return None
+    return _SAFE_CODES.get(str(value).strip().lower())
+
+
+def _client_mismatch(err: dict) -> bool:
+    data = err.get("Data")
+    detail = data.get("__Message") if isinstance(data, dict) else None
+    nested = detail.get("error") if isinstance(detail, dict) else None
+    return any(
+        isinstance(value, str) and value.strip().lower().rstrip(".") in _MISMATCH_MESSAGES
+        for value in (nested, err.get("Message"))
+    )
 
 
 def is_token_expired(account: dict, skew_ms: int = 300_000) -> bool:
@@ -119,36 +168,39 @@ def _parse_exchange(result: dict) -> dict:
     }
 
 
-def _exchange_error(response) -> TraeWorkAuthError:
-    payload = {}
-    try:
-        parsed = response.json()
-        if isinstance(parsed, dict):
-            payload = parsed
-    except ValueError:
-        payload = {}
-    meta = payload.get("ResponseMetadata") if isinstance(payload.get("ResponseMetadata"), dict) else {}
-    err = meta.get("Error") if isinstance(meta.get("Error"), dict) else {}
-    code = str(err.get("Code") or payload.get("code") or "")
-    detail = str(err.get("Message") or payload.get("message") or "")
-    dead = response.status_code in {401, 403} or code in {
-        "20101",
-        "20324",
-        "20125",
-        "20126",
-        "20315",
-        "20401",
-        "20403",
-    }
-    if dead:
-        text = "ExchangeToken failed: HTTP {status} 续期令牌已失效。请打开 TraeWork 重新登录后再导入".format(
-            status=response.status_code or 401
-        )
-        return TraeWorkAuthError(text)
-    text = f"ExchangeToken failed: HTTP {response.status_code}"
-    if detail and detail != "None":
-        text += f" {detail}"
-    return TraeWorkAuthError(text[:240])
+def _exchange_error(response: httpx.Response) -> TraeWorkAuthError:
+    """Convert ExchangeToken failures without echoing upstream payloads."""
+    status = response.status_code
+    code = None
+    reauth = False
+    if status == 429 or status >= 500:
+        # Transport status wins over any platform error in the body.
+        category = "rate_limit" if status == 429 else "upstream"
+    else:
+        try:
+            parsed = response.json()
+        except ValueError:
+            parsed = None
+        payload = parsed if isinstance(parsed, dict) else {}
+        meta = payload.get("ResponseMetadata")
+        err = meta.get("Error") if isinstance(meta, dict) else None
+        err = err if isinstance(err, dict) else {}
+        code = _safe_code(err.get("Code") or payload.get("code"))
+        if status == 400 and _client_mismatch(err):
+            category = "refresh_token_client_mismatch"
+        elif status == 401 or code in _REAUTH_CODES:
+            category = "auth"
+            reauth = True
+        elif status == 403:
+            category = "forbidden"
+        elif code == "InvalidParameter":
+            category = "invalid_parameter"
+        else:
+            category = "request_error"
+    text = f"ExchangeToken failed: HTTP {status} ({category})"
+    if reauth:
+        text += "；请打开 TraeWork 重新登录后再导入"
+    return TraeWorkAuthError(text, status=status, code=code, category=category, reauth=reauth)
 
 
 async def refresh_account(account: dict) -> dict:
@@ -158,9 +210,9 @@ async def refresh_account(account: dict) -> dict:
     extra = extra_of(account)
     private_pem = str(extra.get("private_key_pem") or "")
     if not refresh:
-        raise TraeWorkAuthError("TraeWork account has no refresh_token")
+        raise TraeWorkAuthError("TraeWork account has no refresh_token", reauth=True)
     if not private_pem:
-        raise TraeWorkAuthError("TraeWork account has no device private key")
+        raise TraeWorkAuthError("TraeWork account has no device private key", reauth=True)
     access = str(account.get("access_token") or "")
     device_public_key = str(extra.get("public_key_pem") or "")
     device_key = _load_device_key(private_pem)
@@ -176,18 +228,34 @@ async def refresh_account(account: dict) -> dict:
         "IDEVersion": IDE_VERSION,
     }
     url = f"{_host(account)}{EXCHANGE_PATH}"
-    async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=30.0) as client:
-        response = await client.post(url, headers=oauth_headers(access), json=body)
+    try:
+        async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=30.0) as client:
+            response = await client.post(url, headers=oauth_headers(access), json=body)
+    except (httpx.HTTPError, TimeoutError):
+        raise TraeWorkAuthError(
+            "ExchangeToken failed: HTTP 503 (upstream)", status=503, category="upstream",
+        ) from None
     if response.status_code >= 400:
         raise _exchange_error(response)
     try:
         data = response.json()
     except ValueError as exc:
-        raise TraeWorkAuthError("ExchangeToken returned non-JSON") from exc
-    result = data.get("Result") if isinstance(data.get("Result"), dict) else data
-    parsed = _parse_exchange(result if isinstance(result, dict) else {})
+        raise TraeWorkAuthError(
+            "ExchangeToken returned non-JSON",
+            status=502,
+            category="upstream",
+        ) from exc
+    # A successful HTTP response can still contain a scalar/list JSON body.
+    # Treat it as a malformed exchange response rather than dereferencing it.
+    payload = data if isinstance(data, dict) else {}
+    result = payload.get("Result") if isinstance(payload.get("Result"), dict) else payload
+    parsed = _parse_exchange(result)
     if not parsed.get("access_token"):
-        raise TraeWorkAuthError("ExchangeToken response missing Token")
+        raise TraeWorkAuthError(
+            "ExchangeToken response missing Token",
+            status=502,
+            category="upstream",
+        )
     patch = {**parsed, "status": "active"}
     if not patch.get("refresh_token"):
         patch["refresh_token"] = refresh

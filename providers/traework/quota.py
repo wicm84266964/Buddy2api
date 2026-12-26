@@ -71,26 +71,17 @@ def _number(value) -> float | None:
 
 
 def _is_auth_failure(status_code: int, data: dict) -> bool:
-    if status_code in (401, 403):
+    if status_code == 401:
         return True
+    if not (200 <= status_code < 300 or status_code in (400, 403)):
+        return False
     if data.get("code") == 1001:
         return True
-    message = str(data.get("message") or "").lower()
-    return "not able to authenticate" in message or "authenticate you" in message
-
-
-def _refresh_failure_message(exc: TraeWorkAuthError) -> str:
-    text = str(exc)
-    dead = (
-        "no refresh_token" in text
-        or "no device private key" in text
-        or "HTTP 401" in text
-        or "HTTP 403" in text
-        or "missing Token" in text
-    )
-    if dead:
-        return LOGIN_EXPIRED
-    return text[:240]
+    message = data.get("message")
+    return isinstance(message, str) and message.strip().lower().rstrip(".") in {
+        "we're sorry, but we are not able to authenticate you",
+        "not able to authenticate you",
+    }
 
 
 def _credit_amount(data: dict) -> float:
@@ -161,13 +152,13 @@ def parse_credit_usage(data: dict) -> tuple[float | None, float | None, float | 
     return total - consumed, consumed, total, False
 
 
-async def _refresh_or_error(account: dict) -> tuple[dict, str]:
+async def _refresh_or_error(account: dict, status_code: int = 0) -> tuple[dict, int, str]:
     if not account.get("id"):
-        return account, LOGIN_EXPIRED
+        return account, status_code, LOGIN_EXPIRED
     try:
-        return await refresh_account(account), ""
+        return await refresh_account(account), 0, ""
     except TraeWorkAuthError as exc:
-        return account, _refresh_failure_message(exc)
+        return account, exc.status or status_code, LOGIN_EXPIRED if exc.reauth else str(exc)
 
 
 async def _post_checked(
@@ -175,33 +166,27 @@ async def _post_checked(
     path: str,
     body: dict,
     timeout: float,
-) -> tuple[dict, httpx.Response | None, dict, str]:
+) -> tuple[dict, int, dict, str]:
     current = account
     refreshed = False
     if is_token_expired(current):
-        current, error = await _refresh_or_error(current)
+        current, status_code, error = await _refresh_or_error(current)
         if error:
-            return current, None, {}, error
+            return current, status_code, {}, error
         refreshed = True
-    url = f"{_host(current)}{path}"
     try:
         async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
-            response = await client.post(url, headers=auth_headers(current), json=body)
-    except httpx.HTTPError as exc:
-        return current, None, {}, str(exc)[:240]
-    data = _read_json(response)
-    if refreshed or not _is_auth_failure(response.status_code, data):
-        return current, response, data, ""
-    current, error = await _refresh_or_error(current)
-    if error:
-        return current, response, data, error
-    url = f"{_host(current)}{path}"
-    try:
-        async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
-            response = await client.post(url, headers=auth_headers(current), json=body)
-    except httpx.HTTPError as exc:
-        return current, None, {}, str(exc)[:240]
-    return current, response, _read_json(response), ""
+            response = await client.post(f"{_host(current)}{path}", headers=auth_headers(current), json=body)
+            data = _read_json(response)
+            if not refreshed and _is_auth_failure(response.status_code, data):
+                current, status_code, error = await _refresh_or_error(current, response.status_code)
+                if error:
+                    return current, status_code, {}, error
+                response = await client.post(f"{_host(current)}{path}", headers=auth_headers(current), json=body)
+                data = _read_json(response)
+    except (httpx.HTTPError, TimeoutError):
+        return current, 503, {}, "TraeWork quota request failed: HTTP 503 (upstream)"
+    return current, response.status_code, data, ""
 
 
 def _failure_message(error: str, status_code: int, data: dict) -> str:
@@ -209,13 +194,16 @@ def _failure_message(error: str, status_code: int, data: dict) -> str:
         return error[:240]
     if _is_auth_failure(status_code, data):
         return LOGIN_EXPIRED
+    if status_code == 429:
+        return "HTTP 429 (rate_limit)"
+    if status_code >= 500:
+        return f"HTTP {status_code} (upstream)"
+    if status_code >= 400:
+        return f"HTTP {status_code}"
     return str(data.get("message") or f"HTTP {status_code}")[:240]
 
 
-def _status_row(account: dict, response: httpx.Response | None, data: dict, error: str) -> dict:
-    if error and response is None:
-        return _checkin_row(account, ok=False, message=error)
-    status_code = response.status_code if response is not None else 0
+def _status_row(account: dict, status_code: int, data: dict, error: str) -> dict:
     if error or status_code >= 400 or data.get("code") not in (None, 0):
         return _checkin_row(
             account,
@@ -237,23 +225,20 @@ def _status_row(account: dict, response: httpx.Response | None, data: dict, erro
 
 
 async def fetch_checkin(account: dict, force: bool = False) -> dict:
-    current, response, data, error = await _post_checked(account, CHECKIN_STATUS_PATH, {}, 20.0)
-    return _status_row(current, response, data, error)
+    current, status_code, data, error = await _post_checked(account, CHECKIN_STATUS_PATH, {}, 20.0)
+    return _status_row(current, status_code, data, error)
 
 
 async def claim_checkin(account: dict) -> dict:
-    current, response, data, error = await _post_checked(account, CHECKIN_STATUS_PATH, {}, 20.0)
-    status = _status_row(current, response, data, error)
+    current, status_code, data, error = await _post_checked(account, CHECKIN_STATUS_PATH, {}, 20.0)
+    status = _status_row(current, status_code, data, error)
     if not status.get("ok"):
         return status
     if status.get("already_claimed") or status.get("today_checked_in"):
         status["already_claimed"] = True
         status["message"] = "今日已领取"
         return status
-    current, response, data, error = await _post_checked(current, CHECKIN_CLAIM_PATH, {}, 30.0)
-    if error and response is None:
-        return _checkin_row(current, ok=False, message=error)
-    status_code = response.status_code if response is not None else 0
+    current, status_code, data, error = await _post_checked(current, CHECKIN_CLAIM_PATH, {}, 30.0)
     if error or status_code >= 400 or data.get("code") not in (None, 0):
         return _checkin_row(
             current,
@@ -295,15 +280,12 @@ def _quota_snapshot(
 
 
 async def fetch_quota(account: dict) -> QuotaSnapshot:
-    current, response, data, error = await _post_checked(
+    current, status_code, data, error = await _post_checked(
         account,
         USAGE_PATH,
         {"require_usage": True, "req_source": REQ_SOURCE},
         30.0,
     )
-    if error and response is None:
-        return _quota_snapshot(current, ok=False, message=error)
-    status_code = response.status_code if response is not None else 0
     if error or status_code >= 400 or data.get("code") not in (None, 0):
         return _quota_snapshot(current, ok=False, message=_failure_message(error, status_code, data))
     remaining, used, limit, unlimited = parse_credit_usage(data)
