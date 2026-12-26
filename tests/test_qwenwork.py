@@ -549,105 +549,172 @@ def test_usage_is_read_from_stream_payload():
     assert usage_from_payload("not-json") == ({}, "")
 
 
-def _qwenwork_envelope(body: str, *, status: int = 200) -> str:
+def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> str:
     return json.dumps({"headers": {}, "body": body, "statusCodeValue": status, "statusCode": "OK"})
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_qwenwork_accepts_usage_only_trailer_and_finish_metrics(monkeypatch, stream):
-    """Live QwenWork streams append a choices=[] usage chunk and a metrics frame."""
-    import httpx
+@pytest.mark.parametrize("case", [
+    "wrapped-empty-choices", "wrapped-missing-choices", "bare-before-done", "bare-after-done",
+    "empty-envelopes", "metrics-at-eof", "usage-before-content", "unknown-after-done",
+    "unknown-after-literal-done", "unknown-after-finish",
+    "wrapped-unknown", "usage-with-unknown-key", "usage-with-null-choices", "usage-not-object",
+    "usage-with-bool-count", "429-after-done", "retry-after-usage", "exhausted-after-usage",
+    "retry-after-finish-with-usage",
+])
+def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     from contextlib import asynccontextmanager
+
+    import httpx
     from providers.qwenwork import chat
 
-    account = {"id": 1, "name": "qw", "access_token": "test"}
-    lines = [
-        "data:" + _qwenwork_envelope(json.dumps({
-            "id": "1", "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": "Hi!"}, "finish_reason": None}],
-        })),
-        "data:" + _qwenwork_envelope(json.dumps({
-            "id": "1", "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}],
-        })),
-        "data:" + _qwenwork_envelope(json.dumps({
-            "id": "1", "object": "chat.completion.chunk", "choices": [],
-            "usage": {"prompt_tokens": 32, "completion_tokens": 17, "total_tokens": 49},
-        })),
-        "data:" + _qwenwork_envelope("[DONE]"),
-        "event:finish",
-        'data:{"firstTokenDuration":669,"serverDuration":17,"totalDuration":909}',
-    ]
-    logs = []
+    usage = {"prompt_tokens": 32, "completion_tokens": 17, "total_tokens": 49, "credit": 1.5}
+    stale_usage = {"prompt_tokens": 999, "credit": 99}
+    content = {"id": "1", "object": "chat.completion.chunk",
+               "choices": [{"index": 0, "delta": {"content": "Hi!"}, "finish_reason": None}]}
+    finish = {"id": "1", "object": "chat.completion.chunk",
+              "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    head = [_qwenwork_envelope(json.dumps(item)) for item in (content, finish)]
+    done = _qwenwork_envelope("[DONE]")
+    metrics = '{"firstTokenDuration":669,"serverDuration":17,"totalDuration":909}'
+    trailer = {"usage": usage}
+    bare = json.dumps(trailer)
+    wrapped = _qwenwork_envelope(json.dumps({"id": "1", "object": "chat.completion.chunk", **trailer}))
+    empty_choices = {"id": "1", "object": "chat.completion.chunk", "choices": [], **trailer}
+    rate_limit = _qwenwork_envelope(None, status=429)
+    expected_error = None
+    expected_accounts = [1]
+    attempts = [head + [bare, done, metrics]]
+    if case == "wrapped-empty-choices":
+        attempts = [head + [_qwenwork_envelope(json.dumps(empty_choices)), done, metrics]]
+    elif case == "wrapped-missing-choices":
+        attempts = [head + [wrapped, done, metrics]]
+    elif case == "bare-after-done":
+        attempts = [head + ["[DONE]", bare, metrics]]
+    elif case == "empty-envelopes":
+        attempts = [head + [wrapped, done, "{}", '{"headers":{},"statusCodeValue":200}'] + [
+            _qwenwork_envelope(body) for body in (None, "", "  ", " null ", "{}", {}, [])
+        ] + [metrics]]
+    elif case == "metrics-at-eof":
+        attempts = [head + [wrapped, metrics]]
+    elif case == "usage-before-content":
+        attempts = [[wrapped] + head + [done, metrics]]
+    elif case in {"retry-after-usage", "exhausted-after-usage", "retry-after-finish-with-usage"}:
+        if case == "retry-after-finish-with-usage":
+            first_frames = [json.dumps({**finish, "usage": stale_usage})]
+        else:
+            first_frames = [
+                _qwenwork_envelope(json.dumps({"choices": [], "usage": stale_usage})),
+                json.dumps({"usage": stale_usage}),
+            ]
+        attempts = [first_frames + [rate_limit]]
+        if case != "exhausted-after-usage":
+            attempts.append(head + [wrapped, done, metrics])
+            expected_accounts = [1, 2]
+        else:
+            expected_error = 429
+    elif case != "bare-before-done":
+        unknown = '{"unexpected":true}'
+        bad = {
+            "unknown-after-done": unknown,
+            "unknown-after-literal-done": unknown,
+            "unknown-after-finish": unknown,
+            "wrapped-unknown": _qwenwork_envelope('{"unexpected":true}'),
+            "usage-with-unknown-key": json.dumps({"usage": stale_usage, "unexpected": True}),
+            "usage-with-null-choices": _qwenwork_envelope(json.dumps({"choices": None, "usage": stale_usage})),
+            "usage-not-object": json.dumps({"choices": [], "usage": [32, 17, 49]}),
+            "usage-with-bool-count": json.dumps({"usage": {"prompt_tokens": True}}),
+            "429-after-done": rate_limit,
+        }[case]
+        terminal = {"unknown-after-literal-done": ["[DONE]"], "unknown-after-finish": []}.get(case, [done])
+        attempts = [head + [wrapped] + terminal + [bad]]
+        expected_error = 429 if case == "429-after-done" else 502
+
+    logs, accounts, failed, succeeded = [], [], [], []
 
     @asynccontextmanager
-    async def slot(_account):
+    async def slot(account):
+        accounts.append(account["id"])
         yield
 
-    class Response:
-        status_code = 200
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def aiter_lines(self):
-            for line in lines:
-                yield line
-
-    class Client:
-        def __init__(self, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def stream(self, *args, **kwargs):
-            return Response()
+    def respond(_request):
+        wire = "".join(("event: finish\n" if frame == metrics else "") + f"data: {frame}\n\n"
+                       for frame in attempts[len(accounts) - 1])
+        return httpx.Response(200, text=wire)
 
     async def pick(tried):
-        return None if tried else account
+        return {"id": len(tried) + 1, "name": "synthetic"}
 
+    client = httpx.AsyncClient
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond)))
     monkeypatch.setattr(chat, "_pick", pick)
     monkeypatch.setattr(chat, "_packed_request", lambda *args: ("https://upstream.test/chat", {}, "{}"))
-    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: Client())
     monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
-    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 1)
-    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: None)
-    monkeypatch.setattr(chat.auth_manager, "mark_account_success", lambda *args: None)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: len(attempts))
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failed.append(args))
+    monkeypatch.setattr(chat.auth_manager, "mark_account_success", succeeded.append)
     monkeypatch.setattr(chat.db, "record_request", logs.append)
 
     async def run():
-        kind, result = await chat.chat_completions(
-            {"model": "deepseek-flash", "stream": stream,
-             "messages": [{"role": "user", "content": "hi"}]},
-            None,
-        )
-        if stream:
-            assert kind == "stream"
-            return b"".join([chunk async for chunk in result])
-        assert kind == "json", result
-        return result
+        kind, result = await chat.chat_completions({"model": "deepseek-flash", "stream": stream}, None)
+        if not stream:
+            assert kind == ("error" if expected_error else "json"), result
+            return result
+        assert kind == "stream"
+        return [frame.decode().strip().removeprefix("data: ") async for frame in result]
 
     output = asyncio.run(run())
-    if stream:
-        assert b"Hi!" in output
-        assert b"Malformed" not in output
-        assert output.count(b"data: ") == 4  # 2 deltas + finish + usage trailer
-        assert output.endswith(b"data: [DONE]\n\n")
+    assert accounts == expected_accounts
+    if expected_error:
+        prior_output = case != "exhausted-after-usage"
+        assert succeeded == []
+        assert failed == [(1, expected_error)]
+        if stream:
+            assert output[:-1] == ([json.dumps(content), json.dumps(finish)] if prior_output else [])
+            detail = json.loads(output[-1])
+        else:
+            status, detail = output
+            assert status == expected_error
+        assert detail["error"]["status"] == expected_error
+        assert detail["error"]["message"] == ("HTTP 429" if expected_error == 429 else "Malformed upstream stream")
+        assert detail["error"]["type"] == ("rate_limit_error" if expected_error == 429 else "server_error")
+        expected_counts = (32, 17, 49, 1.5) if stream and prior_output else (0, 0, 0, None)
+        assert len(logs) == 1
+        assert logs[0]["finish_reason"] == "error"
+        assert logs[0]["status_code"] == expected_error
     else:
-        assert output["choices"][0]["message"]["content"] == "Hi!"
-        assert output["usage"]["prompt_tokens"] == 32
-        assert output["usage"]["completion_tokens"] == 17
-    assert logs[0]["status_code"] == 200
-    assert logs[0]["prompt_tokens"] == 32
-    assert logs[0]["completion_tokens"] == 17
-    assert logs[0]["finish_reason"] == "stop"
+        assert succeeded == [expected_accounts[-1]]
+        retried = len(expected_accounts) > 1
+        assert failed == ([(1, 429)] if retried else [])
+        if stream:
+            assert output[-1] == "[DONE]"
+            frames = [json.loads(frame) for frame in output[:-1]]
+            assert frames[:2] == [content, finish]
+            assert len(frames) == 3
+            assert frames[2]["usage"] == usage
+            if case == "wrapped-empty-choices":
+                assert frames[2]["choices"] == []
+            else:
+                assert "choices" not in frames[2]
+        else:
+            assert output["choices"][0]["message"]["content"] == "Hi!"
+            assert output["choices"][0]["finish_reason"] == "stop"
+            assert output["usage"] == usage
+        if not stream and retried:
+            assert len(logs) == 2
+            retry = logs[0]
+            assert (retry["account_id"], retry["status_code"], retry["finish_reason"]) == (1, 429, "retry")
+            assert (retry["prompt_tokens"], retry["completion_tokens"], retry["total_tokens"], retry["credit"]) == (0, 0, 0, None)
+            assert not retry["increment_usage"]
+        else:
+            assert len(logs) == 1
+        assert (logs[-1]["account_id"], logs[-1]["status_code"], logs[-1]["finish_reason"]) == (
+            expected_accounts[-1], 200, "stop",
+        )
+        expected_counts = (32, 17, 49, 1.5)
+    log = logs[-1]
+    assert log["increment_usage"]
+    assert (log["prompt_tokens"], log["completion_tokens"], log["total_tokens"], log["credit"]) == expected_counts
 
 
 def test_static_models_include_live_and_legacy_ids():
