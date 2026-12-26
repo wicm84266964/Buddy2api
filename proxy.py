@@ -180,10 +180,6 @@ def _context_account_rule(status: int, detail, body: dict):
 def _workbuddy_error_rule(status: int, detail, body: dict | None):
     from router import _classify_error
 
-    if workbuddy_outbound.is_model_rate_limit(status, detail):
-        # The transport applies the model-only cooldown with Retry-After.
-        # Neither the account rule nor the generic status fallback may cool the account.
-        return "rotate", status, detail, FAILURE_UPSTREAM_HTTP
     ruled = workbuddy_outbound.account_rule(status, detail)
     if status in (429, 503) and ruled and ruled[3] == "context_length_exceeded":
         return None
@@ -202,15 +198,20 @@ def _workbuddy_error_rule(status: int, detail, body: dict | None):
     return None
 
 
-def _apply_account_rule(account_id: int, status: int, detail, body: dict | None = None):
+def _apply_account_rule(account_id: int, status: int, detail, body: dict | None = None,
+                        *, model_limited: bool = False):
     """Apply a request or account decision before falling back to HTTP status."""
+    if model_limited:
+        # The transport already recorded Retry-After. Never infer model scope
+        # here from a response status or a normalized client envelope.
+        return "rotate", status, detail, FAILURE_UPSTREAM_HTTP
     ruled = _workbuddy_error_rule(status, detail, body)
     if ruled is None:
         return None
     action, client_status, client_detail, failure = ruled
     if action == "expire":
         auth_manager.mark_account_failure(account_id, 401)
-    elif action == "rotate" and not workbuddy_outbound.is_model_rate_limit(status, detail):
+    elif action == "rotate":
         # A quota envelope (6004) tells us when the window rolls over; feeding
         # that in stops the gateway from re-trying a drained account every 30s.
         auth_manager.mark_account_failure(
@@ -221,10 +222,8 @@ def _apply_account_rule(account_id: int, status: int, detail, body: dict | None 
     return action, client_status, client_detail, failure
 
 
-def _remember_model_limit(channel: str, account: dict, model: str | None, status: int,
+def _remember_model_limit(channel: str, account: dict, model: str,
                           detail: dict, response: httpx.Response) -> dict:
-    if not model or not workbuddy_outbound.is_model_rate_limit(status, detail):
-        return detail
     floor = workbuddy_outbound.retry_after_seconds(response.headers.get("Retry-After"))
     reset = workbuddy_outbound.quota_reset_seconds(detail) or 0.0
     auth_manager.mark_model_rate_limit(channel, account["id"], model, max(floor, reset))
@@ -252,8 +251,9 @@ async def _pick_for_model(tried_ids: set[int], channel: str, model: str):
     return account, min(blocked.values(), default=0.0)
 
 
-# A private collector result tag, not part of the public error envelope.
+# Private collector result tags, never part of a public error envelope.
 _LOCAL_MODEL_COOLDOWN = object()
+_UPSTREAM_MODEL_LIMIT = object()
 
 
 class _ModelCoolingDown(Exception):
@@ -623,38 +623,47 @@ def _err_sse_event(raw: bytes, status: int, failure: str | None = None) -> bytes
     return event.encode("utf-8")
 
 
-def _wire_http_status(obj) -> int | None:
+def _wire_http_statuses(obj) -> tuple[int, ...]:
     from router import _error_fields, _http_error_status
 
     if not isinstance(obj, dict):
-        return None
+        return ()
     error = _error_fields(obj)
     candidates = (
         error.get("status"), error.get("status_code"), obj.get("status"), obj.get("status_code"),
         error.get("statusCode"), obj.get("statusCode"), error.get("code"), obj.get("code"),
     )
-    statuses = [_http_error_status(candidate) for candidate in candidates]
-    # Preserve WorkBuddy's explicit in-band throttle/unavailable signal.
-    return next((status for status in statuses if status in (429, 503)),
-                next((status for status in statuses if status is not None), None))
+    return tuple(status for candidate in candidates if (status := _http_error_status(candidate)) is not None)
 
 
-def _wire_status(obj) -> int:
+def _has_wire_status_field(obj) -> bool:
+    return isinstance(obj, dict) and any(
+        any(key in node for key in ("status", "status_code", "statusCode"))
+        for node in (obj, obj.get("error")) if isinstance(node, dict)
+    )
+
+
+def _wire_status(obj, statuses: tuple[int, ...] | None = None) -> int:
     from router import _classify_error
 
-    status = _wire_http_status(obj)
-    if isinstance(obj, dict):
-        nodes = (obj, obj.get("error"))
-        status_fields = ("status", "status_code", "statusCode")
-        if status is None and not any(
-            any(key in node for key in status_fields) for node in nodes if isinstance(node, dict)
-        ) and workbuddy_outbound.has_model_rate_limit_signature(obj):
-            return 429
-        # A Tencent rotation envelope is an account condition rather than an
-        # invalid request, even when the SSE payload carries a generic 400.
-        if status == 400 and _is_tencent_rotation(obj):
-            return 502
+    statuses = _wire_http_statuses(obj) if statuses is None else statuses
+    # Preserve response precedence without discarding conflicts for the policy below.
+    status = next((value for value in statuses if value in (429, 503)), statuses[0] if statuses else None)
+    if status is None and not _has_wire_status_field(obj) and workbuddy_outbound.has_model_rate_limit_signature(obj):
+        return 429
+    # A Tencent rotation envelope is an account condition rather than an
+    # invalid request, even when the SSE payload carries a generic 400.
+    if status == 400 and _is_tencent_rotation(obj):
+        return 502
     return _classify_error(status, obj, channel="workbuddy")[0]
+
+
+def _wire_error_policy(obj) -> tuple[int, bool]:
+    """Return the response status and whether the raw SSE permits model-only backoff."""
+    statuses = _wire_http_statuses(obj)
+    status = _wire_status(obj, statuses)
+    unambiguous = all(value == 429 for value in statuses) if statuses else not _has_wire_status_field(obj)
+    return status, unambiguous and workbuddy_outbound.is_model_rate_limit(status, obj)
 
 
 def _is_tencent_rotation(detail) -> bool:
@@ -679,7 +688,7 @@ def _wire_error(obj):
         return (
             obj.get("error") is not None
             or any(obj.get(key) not in (None, 0, "0", "") for key in ("code", "errCode", "error_code"))
-            or _wire_http_status(obj) is not None
+            or _wire_http_statuses(obj)
             or (obj.get("type") and _wire_status(obj) != 502)
         )
     return False
@@ -1242,7 +1251,7 @@ async def _json_chat_with_stall_retry(
                     retry_result = await _collect_stream(
                         url, headers, retry_body, account, api_key_info, model_name, retry_t0
                     )
-                    if retry_result[0] in ("error", _LOCAL_MODEL_COOLDOWN):
+                    if retry_result[0] in ("error", _LOCAL_MODEL_COOLDOWN, _UPSTREAM_MODEL_LIMIT):
                         status, detail = retry_result[1]
                         if _context_account_rule(status, detail, body):
                             return ("error", (status, detail))
@@ -1259,9 +1268,12 @@ async def _json_chat_with_stall_retry(
                 return result
 
         local_model_cooldown = result[0] is _LOCAL_MODEL_COOLDOWN
+        model_limited = result[0] is _UPSTREAM_MODEL_LIMIT
         err_status, detail = result[1]
         result = last_error = ("error", (err_status, detail))
-        ruled = None if local_model_cooldown else _apply_account_rule(account["id"], err_status, detail, body)
+        ruled = None if local_model_cooldown else _apply_account_rule(
+            account["id"], err_status, detail, body, model_limited=model_limited,
+        )
         if ruled is not None:
             action, client_status, client_detail, failure = ruled
             last_error = ("error", (client_status, client_detail))
@@ -1520,6 +1532,9 @@ async def _stream_upstream(
         pending_terminal_events: list[bytes] = []
         pending_terminal_bytes = 0
         stop_reading = False
+        upstream_detail = None
+        ruled = None
+        wire_status = 502
 
         def forward_event(data: bytes):
             nonlocal output_started, prelude_bytes, pending_terminal_bytes
@@ -1561,11 +1576,15 @@ async def _stream_upstream(
                     if response.status_code != 200:
                         raw_error = await response.aread()
                         failure, http_msg = _classify_http_status(response.status_code, raw_error)
-                        parsed = _remember_model_limit(
-                            provider, account, body["model"], response.status_code,
-                            _safe_err(raw_error, response.status_code), response,
+                        parsed = _safe_err(raw_error, response.status_code)
+                        model_limited = bool(body["model"]) and workbuddy_outbound.is_model_rate_limit(
+                            response.status_code, parsed,
                         )
-                        ruled = _apply_account_rule(account["id"], response.status_code, parsed, body)
+                        if model_limited:
+                            parsed = _remember_model_limit(provider, account, body["model"], parsed, response)
+                        ruled = _apply_account_rule(
+                            account["id"], response.status_code, parsed, body, model_limited=model_limited,
+                        )
                         if ruled is not None:
                             action, client_status, client_detail, ruled_failure = ruled
                             message = http_msg
@@ -1652,6 +1671,27 @@ async def _stream_upstream(
                             stop_reading = True
                         if stop_reading:
                             break
+                    if not stop_reading:
+                        for data in decoder.finish():
+                            for event in forward_event(data):
+                                yield event
+                            if (
+                                observer.seen_done or observer.parser_error
+                                or observer.malformed_data_event or observer.upstream_error
+                            ):
+                                break
+                    # Record an in-band limit before releasing the slot to queued requests.
+                    upstream_detail = observer.upstream_error_event
+                    if upstream_detail is not None:
+                        wire_status, model_limited = _wire_error_policy(upstream_detail)
+                        model_limited = model_limited and bool(body["model"])
+                        if model_limited:
+                            upstream_detail = _remember_model_limit(
+                                provider, account, body["model"], upstream_detail, response,
+                            )
+                        ruled = _apply_account_rule(
+                            account["id"], wire_status, upstream_detail, body, model_limited=model_limited,
+                        )
         except _ModelCoolingDown as exc:
             last_error_event = exc.detail
             last_status = 429
@@ -1688,37 +1728,19 @@ async def _stream_upstream(
             yield _err_sse_event(last_error, 502, failure)
             return
 
-        if not stop_reading:
-            for data in decoder.finish():
-                for event in forward_event(data):
-                    yield event
-                if (
-                    observer.seen_done or observer.parser_error
-                    or observer.malformed_data_event or observer.upstream_error
-                ):
-                    break
         if decoder.parser_error and not observer.seen_done:
             observer.parser_error = decoder.parser_error
 
         eof_error = observer.eof_error()
         if eof_error:
-            upstream_detail = observer.upstream_error_event
-            wire_status = _wire_status(upstream_detail)
             failure = _classify_stream_eof(observer, eof_error)
-            if upstream_detail is not None:
-                upstream_detail = _remember_model_limit(
-                    provider, account, body["model"], wire_status, upstream_detail, response,
-                )
-                ruled = _apply_account_rule(account["id"], wire_status, upstream_detail, body)
-            else:
-                ruled = None
             if ruled is None:
                 auth_manager.mark_account_failure(account["id"], wire_status)
             else:
                 _, wire_status, upstream_detail, failure = ruled
             if upstream_detail is not None and (
                 (ruled is not None and ruled[0] == "stop")
-                or (wire_status != 502 and _wire_http_status(upstream_detail) is None)
+                or (wire_status != 502 and not _wire_http_statuses(upstream_detail))
                 or (wire_status in (429, 503) and isinstance(upstream_detail.get("error"), dict))
             ):
                 # Report remapped request errors and inferred statuses; otherwise
@@ -1862,8 +1884,10 @@ async def _collect_stream(
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     raw = await r.aread()
-                    detail = _remember_model_limit(channel, account, wire_model, r.status_code,
-                                                   _safe_err(raw, r.status_code), r)
+                    detail = _safe_err(raw, r.status_code)
+                    if wire_model and workbuddy_outbound.is_model_rate_limit(r.status_code, detail):
+                        detail = _remember_model_limit(channel, account, wire_model, detail, r)
+                        return (_UPSTREAM_MODEL_LIMIT, (r.status_code, detail))
                     return ("error", (r.status_code, detail))
 
                 async for line in _response_lines(r):
@@ -1881,9 +1905,11 @@ async def _collect_stream(
                     if not isinstance(chunk, dict):
                         continue
                     if _wire_error(chunk):
-                        status = _wire_status(chunk)
-                        detail = _remember_model_limit(channel, account, wire_model, status, chunk, r)
-                        return ("error", (status, detail))
+                        status, model_limited = _wire_error_policy(chunk)
+                        if wire_model and model_limited:
+                            detail = _remember_model_limit(channel, account, wire_model, chunk, r)
+                            return (_UPSTREAM_MODEL_LIMIT, (status, detail))
+                        return ("error", (status, chunk))
                     model = chunk.get("model") or model
                     if chunk.get("usage"):
                         usage = chunk["usage"]

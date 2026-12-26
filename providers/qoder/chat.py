@@ -126,6 +126,15 @@ def _error_detail(raw, *, status: int | None = None, secrets: tuple[str, ...] = 
             elif code in QUOTA_REFUSAL_CODES:
                 # An explicit request-error type takes precedence over the balance code.
                 code = kind
+    if status in (None, 402) and code in QUOTA_REFUSAL_CODES:
+        kind_code = kind.lower()
+        if kind_code not in {
+            "invalid_request_error", "authentication_error", "permission_error",
+            "invalid_api_key", "permission_denied",
+        } and (kind_code in _REQUEST_ERROR_CODES or kind_code.startswith("invalid_image")):
+            # Only a specific request error overrides the quota code. Return 400
+            # so neither account selection nor router failover retries the 402.
+            status, code = 400, kind
     if status is None and nested is None and not request_error and code not in QUOTA_REFUSAL_CODES and "server_error" not in (code, kind):
         return None
     if status is None:

@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from typing import AsyncGenerator
 
 import httpx
@@ -345,6 +346,30 @@ async def renew_account(account: dict) -> dict:
         raise
 
 
+def _unpinned_candidates(
+    exclude_ids: set[int], pick_active: Callable[[set[int]], dict | None],
+) -> Iterator[dict]:
+    """Traverse eligible active rows, then expired rows, once per account."""
+    excluded = set(exclude_ids)
+    while account := pick_active(excluded):
+        account_id = int(account["id"])
+        if account_id in excluded:
+            break
+        # A failed renewal can move this row to expired before the next pick.
+        excluded.add(account_id)
+        yield account
+
+    for account in db.list_accounts(provider=CHANNEL_ID):
+        account_id = int(account["id"])
+        if (
+            account.get("status") == "expired"
+            and account_id not in excluded
+            and not auth_manager.account_is_cooling_down(account_id)
+        ):
+            excluded.add(account_id)
+            yield account
+
+
 async def _pick(tried: set[int]) -> dict | None:
     # A dispatcher pin is a hard boundary: never try a sibling account while
     # this hop is pinned, including when refreshing the pinned account fails.
@@ -361,34 +386,14 @@ async def _pick(tried: set[int]) -> dict | None:
         except TraeWorkAuthError as exc:
             raise _refresh_unavailable(exc) from exc
 
-    # Pick all eligible active accounts before falling back to explicitly
-    # expired rows.  This prevents one stale active token from hiding a good
-    # sibling, while keeping the existing async picker contract intact.
-    excluded = set(tried)
     refresh_error = None
-    for _ in range(len(db.list_accounts(provider=CHANNEL_ID)) + 1):
-        account = auth_manager.pick_account(excluded, provider=CHANNEL_ID)
-        if not account:
-            break
-        account_id = int(account.get("id") or 0)
-        if not is_token_expired(account):
+    for account in _unpinned_candidates(
+        tried, lambda excluded: auth_manager.pick_account(excluded, provider=CHANNEL_ID),
+    ):
+        if account.get("status") != "expired" and not is_token_expired(account):
             return account
-        excluded.add(account_id)
         try:
             return await renew_account(account)
-        except TraeWorkAuthError as exc:
-            refresh_error = exc
-
-    expired = [
-        row
-        for row in db.list_accounts(provider=CHANNEL_ID)
-        if row.get("status") == "expired" and row.get("id") not in excluded
-    ]
-    for row in expired:
-        if auth_manager.account_is_cooling_down(int(row["id"])):
-            continue
-        try:
-            return await renew_account(row)
         except TraeWorkAuthError as exc:
             refresh_error = exc
 

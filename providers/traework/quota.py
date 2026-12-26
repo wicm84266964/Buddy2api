@@ -186,6 +186,9 @@ async def _post_checked(
                 data = _read_json(response)
     except (httpx.HTTPError, TimeoutError):
         return current, 503, {}, "TraeWork quota request failed: HTTP 503 (upstream)"
+    # The final response can be an auth rejection even on 2xx without a code.
+    if _is_auth_failure(response.status_code, data):
+        return current, response.status_code, data, LOGIN_EXPIRED
     return current, response.status_code, data, ""
 
 

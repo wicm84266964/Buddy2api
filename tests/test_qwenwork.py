@@ -689,6 +689,9 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
     "unexpected-chunk-with-delta", "invalid-finish-type", "empty-envelope-with-usage",
     "empty-envelope-with-usage-no-terminal", "empty-envelope-with-usage-429", "unexpected-finish-429",
     "tool-delta-and-finish-with-usage",
+    "outer-usage-on-chunk", "inner-usage-overrides-outer",
+    "message-only-content", "message-only-tool-call", "message-only-reasoning",
+    "content-after-wrapped-done", "content-after-literal-done", "late-chunk-after-output",
 ])
 def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     from contextlib import asynccontextmanager
@@ -725,6 +728,39 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         content = {"choices": [{"delta": {"tool_calls": [{"index": 0, **call}]}}]}
         finish = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": usage}
         attempts = [[json.dumps(content), _qwenwork_envelope(finish), metrics]]
+    elif case == "outer-usage-on-chunk":
+        attempts = [[json.dumps({**json.loads(_qwenwork_envelope(content)), "usage": usage}),
+                     head[1], done, metrics]]
+        content = {**content, "usage": usage}
+    elif case == "inner-usage-overrides-outer":
+        inner_usage = {"completion_tokens": 17, "total_tokens": 49, "credit": 1.5}
+        inner = {**finish, "usage": inner_usage}
+        outer = {**json.loads(_qwenwork_envelope(json.dumps(inner))),
+                 "usage": {"prompt_tokens": 32, "completion_tokens": 999, "credit": 99}}
+        attempts = [[head[0], json.dumps(outer), done, metrics]]
+        finish = {**finish, "usage": usage}
+    elif case.startswith("message-only-"):
+        message = {
+            "message-only-content": {"content": "unsupported"},
+            "message-only-tool-call": {"tool_calls": [{"id": "call_1", "type": "function",
+                                                       "function": {"name": "lookup", "arguments": "{}"}}]},
+            "message-only-reasoning": {"reasoning_content": "unsupported"},
+        }[case]
+        message = {"object": "chat.completion", "choices": [{
+            "message": {"role": "assistant", **message}, "finish_reason": "stop",
+        }], "usage": stale_usage}
+        attempts = [[_qwenwork_envelope(message), done]]
+        prior_chunks = []
+        has_prior_usage = False
+        expected_error = 502
+    elif case in {"content-after-wrapped-done", "content-after-literal-done", "late-chunk-after-output"}:
+        terminal = "[DONE]" if case == "content-after-literal-done" else done
+        late = {"choices": [{"delta": {"content": "late"}, "finish_reason": None}], "usage": stale_usage}
+        prior_chunks = [content] if case == "late-chunk-after-output" else []
+        prefix = head[:1] if prior_chunks else []
+        attempts = [prefix + [terminal, bare, metrics, json.dumps(late)]]
+        has_prior_usage = bool(prior_chunks)
+        expected_error = 502
     elif case in {
         "unexpected-finish-with-usage", "wrapped-unexpected-finish-with-usage", "finish-without-delta",
         "unexpected-chunk-with-delta", "invalid-finish-type",
@@ -853,7 +889,7 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
             assert output[-1] == "[DONE]"
             frames = [json.loads(frame) for frame in output[:-1]]
             assert frames[:2] == [content, finish]
-            if no_usage or tool_call:
+            if no_usage or tool_call or case in {"outer-usage-on-chunk", "inner-usage-overrides-outer"}:
                 assert len(frames) == 2
             else:
                 assert len(frames) == 3

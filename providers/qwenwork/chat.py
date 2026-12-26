@@ -6,7 +6,7 @@ import json
 import re
 import time
 import uuid
-from typing import AsyncGenerator
+from typing import AsyncGenerator, NamedTuple
 
 import httpx
 
@@ -551,11 +551,9 @@ def _completion_choice(item: dict) -> dict | None:
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
     choice = choices[0]
-    delta, message = choice.get("delta"), choice.get("message")
-    # A terminal delta may be empty, but a bare finish_reason is not a chunk.
-    if not isinstance(delta, dict) and not isinstance(message, dict):
-        return None
-    if any(value is not None and not isinstance(value, dict) for value in (delta, message)):
+    # An empty delta can terminate a chunk. There is no QwenWork SSE fixture
+    # establishing how to handle a full message (alone or alongside a delta).
+    if not isinstance(choice.get("delta"), dict) or choice.get("message") is not None:
         return None
     finish = choice.get("finish_reason")
     return choice if finish is None or isinstance(finish, str) else None
@@ -587,6 +585,83 @@ def unwrap_sse_payload(raw: str, *, check_error: bool = True) -> list[str]:
     if not inner_text or inner_text in {"[DONE]", "{}", "null"}:
         return []
     return [inner_text]
+
+
+class _SSEChunk(NamedTuple):
+    item: dict
+    text: str
+    choice: dict | None  # None for a validated usage-only frame.
+    has_output: bool = False
+
+
+class _SSEFailure(Exception):
+    def __init__(self, failure: tuple[int, dict]):
+        super().__init__(failure[1]["error"]["message"])
+        self.failure = failure
+
+
+async def _read_sse(response: httpx.Response, secrets: tuple[str, ...], *,
+                    streaming: bool = False) -> AsyncGenerator[_SSEChunk, None]:
+    def malformed(status: int = 502) -> _SSEFailure:
+        return _SSEFailure(_error_detail("Malformed upstream stream", status=status))
+
+    if response.status_code >= 400:
+        raise _SSEFailure(_error_detail(await _read_error_body(response),
+                                       status=response.status_code, secrets=secrets))
+
+    saw_done = saw_finish = saw_output = False
+    async for line in response.aiter_lines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            saw_done = True
+            continue
+        # Keep explicit errors visible even in the tail after [DONE].
+        failure = _error_detail(data, secrets=secrets)
+        if failure is not None:
+            raise _SSEFailure(failure)
+        outer = _error_json(data)
+        if not isinstance(outer, dict):
+            raise malformed()
+        if outer.keys() <= _ENVELOPE_KEYS and str(outer.get("body") or "").strip() == "[DONE]":
+            saw_done = True
+            continue
+        inners = unwrap_sse_payload(data, check_error=False)
+        if not inners:
+            if _is_empty_envelope(outer) or _is_stream_metadata(outer):
+                continue
+            raise malformed()
+        for inner in inners:
+            item = _error_json(inner)
+            if not isinstance(item, dict):
+                raise malformed()
+            if _is_usage_only(item):
+                yield _SSEChunk(item, inner, None)
+                continue
+            if item.get("choices") == [] and "usage" not in item and item.keys() <= _CHUNK_KEYS:
+                continue
+            choice = _completion_choice(item)
+            # [DONE] closes the completion, not the transport. Trailers may
+            # still arrive, but a later choice cannot use that earlier marker.
+            if choice is None or saw_done:
+                raise malformed()
+            outer_usage = outer.get("usage")
+            if "body" in outer and isinstance(outer_usage, dict) and outer_usage:
+                inner_usage = item.get("usage")
+                usage = {**outer_usage, **(inner_usage if isinstance(inner_usage, dict) else {})}
+                if usage != inner_usage:
+                    item = {**item, "usage": usage}
+                    inner = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+            delta = choice["delta"]
+            has_output = bool(delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"))
+            saw_output |= has_output
+            saw_finish |= bool(choice.get("finish_reason"))
+            yield _SSEChunk(item, inner, choice, has_output)
+
+    if not saw_output or not (saw_done or saw_finish):
+        # Unfinished buffered output can still be retried on another account.
+        raise malformed(502 if streaming and saw_output else 503)
 
 
 def _aggregate(chunks: list[dict], model: str) -> dict:
@@ -717,76 +792,13 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
             url, headers, packed = _packed_request(account, raw, upstream_model)
             chunks: list[dict] = []
             failure = None
-            saw_output = False
-            saw_terminal = False
-            async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=120.0) as client:
-                async with client.stream("POST", url, headers=headers, content=packed) as response:
-                    if response.status_code >= 400:
-                        failure = _error_detail(await _read_error_body(response), status=response.status_code, secrets=secrets)
-                    else:
-                        async for line in response.aiter_lines():
-                            if not line.startswith("data:"):
-                                continue
-                            data = line[5:].strip()
-                            if data == "[DONE]":
-                                saw_terminal = True
-                                continue
-                            failure = _error_detail(data, secrets=secrets)
-                            if failure is not None:
-                                break
-                            try:
-                                outer = json.loads(data)
-                            except (TypeError, ValueError):
-                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                break
-                            if not isinstance(outer, dict):
-                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                break
-                            if (outer.keys() <= _ENVELOPE_KEYS
-                                    and str(outer.get("body") or "").strip() == "[DONE]"):
-                                saw_terminal = True
-                                continue
-                            inners = unwrap_sse_payload(data, check_error=False)
-                            if not inners:
-                                if _is_empty_envelope(outer) or _is_stream_metadata(outer):
-                                    continue
-                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                break
-                            for inner in inners:
-                                try:
-                                    item = json.loads(inner)
-                                except (TypeError, ValueError):
-                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                    break
-                                if not isinstance(item, dict):
-                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                    break
-                                if _is_usage_only(item):
-                                    chunks.append(item)
-                                    continue
-                                choices = item.get("choices")
-                                if choices == [] and "usage" not in item and item.keys() <= _CHUNK_KEYS:
-                                    continue
-                                choice = _completion_choice(item)
-                                if choice is None:
-                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                    break
-                                saw_terminal = saw_terminal or bool(choice.get("finish_reason"))
-                                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
-                                message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-                                calls = delta.get("tool_calls") or message.get("tool_calls") or []
-                                valid = bool(delta.get("content") or delta.get("reasoning_content")
-                                             or message.get("content") or calls)
-                                saw_output = saw_output or valid
-                                # Non-stream responses are buffered locally; an
-                                # incomplete upstream response may still retry.
-                                output_started = output_started or (client_wants_stream and valid)
-                                chunks.append(item)
-                            if failure is not None:
-                                break
-            if failure is None and (not saw_output or not saw_terminal):
-                status = 502 if output_started else 503
-                failure = _error_detail("Malformed upstream stream", status=status, secrets=secrets)
+            try:
+                async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=120.0) as client:
+                    async with client.stream("POST", url, headers=headers, content=packed) as response:
+                        async for chunk in _read_sse(response, secrets):
+                            chunks.append(chunk.item)
+            except _SSEFailure as exc:
+                failure = exc.failure
             if failure is not None:
                 status, detail = failure
                 invalid_input = _invalid_input(detail)
@@ -806,9 +818,7 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
             auth_manager.mark_account_success(account_id)
             _log(
                 api_key_info, account, model_name, False,
-                int(usage.get("prompt_tokens") or 0),
-                int(usage.get("completion_tokens") or 0),
-                int(usage.get("total_tokens") or 0),
+                *token_counts(usage),
                 aggregated["choices"][0].get("finish_reason") or "stop",
                 200, "", t0, usage=usage,
             )
@@ -858,84 +868,25 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
         usage: dict = {}
         usage_trailers: list[bytes] = []
         finish = "stop"
-        saw_valid = False
-        saw_terminal = False
         try:
             url, headers, packed = _packed_request(account, raw, upstream_model)
-            async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=None) as client:
-                async with client.stream("POST", url, headers=headers, content=packed) as response:
-                    if response.status_code >= 400:
-                        failure = _error_detail(await _read_error_body(response), status=response.status_code, secrets=secrets)
-                    else:
-                        async for line in response.aiter_lines():
-                            if not line.startswith("data:"):
+            try:
+                async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=None) as client:
+                    async with client.stream("POST", url, headers=headers, content=packed) as response:
+                        async for item, inner, choice, has_output in _read_sse(response, secrets, streaming=True):
+                            if isinstance(item.get("usage"), dict):
+                                usage.update(item["usage"])
+                            if choice is None:
+                                # Do not expose trailers from an attempt that may still fail.
+                                usage_trailers.append(f"data: {inner}\n\n".encode("utf-8"))
                                 continue
-                            data = line[5:].strip()
-                            if data == "[DONE]":
-                                saw_terminal = True
-                                continue
-                            failure = _error_detail(data, secrets=secrets)
-                            if failure is not None:
-                                break
-                            try:
-                                outer = json.loads(data)
-                            except json.JSONDecodeError:
-                                outer = None
-                            if not isinstance(outer, dict):
-                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                break
-                            if (outer.keys() <= _ENVELOPE_KEYS
-                                    and str(outer.get("body") or "").strip() == "[DONE]"):
-                                saw_terminal = True
-                                continue
-                            inners = unwrap_sse_payload(data, check_error=False)
-                            if not inners:
-                                if _is_empty_envelope(outer) or _is_stream_metadata(outer):
-                                    continue
-                                failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                break
-                            for inner in inners:
-                                try:
-                                    item = json.loads(inner)
-                                except json.JSONDecodeError:
-                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                    break
-                                if not isinstance(item, dict):
-                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                    break
-                                if _is_usage_only(item):
-                                    usage.update(item["usage"])
-                                    # Do not expose usage from an attempt that may still fail.
-                                    usage_trailers.append(f"data: {inner}\n\n".encode("utf-8"))
-                                    continue
-                                choices = item.get("choices")
-                                if choices == [] and "usage" not in item and item.keys() <= _CHUNK_KEYS:
-                                    continue
-                                choice = _completion_choice(item)
-                                if choice is None:
-                                    failure = _error_detail("Malformed upstream stream", status=502, secrets=secrets)
-                                    break
-                                # Keep usage on ordinary completion chunks and their envelopes.
-                                for frame in (outer, item):
-                                    if isinstance(frame.get("usage"), dict):
-                                        usage.update(frame["usage"])
-                                inner_finish = choice.get("finish_reason") or ""
-                                if inner_finish:
-                                    finish = inner_finish
-                                    saw_terminal = True
-                                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
-                                message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-                                calls = delta.get("tool_calls") or message.get("tool_calls") or []
-                                valid = bool(delta.get("content") or delta.get("reasoning_content") or calls)
-                                if valid or (inner_finish and output_started):
-                                    saw_valid = saw_valid or valid
-                                    output_started = output_started or valid
-                                    yield f"data: {inner}\n\n".encode("utf-8")
-                            if failure is not None:
-                                break
-            if failure is None and (not saw_valid or not saw_terminal):
-                status = 502 if output_started else 503
-                failure = _error_detail("Malformed upstream stream", status=status, secrets=secrets)
+                            inner_finish = choice.get("finish_reason")
+                            finish = inner_finish or finish
+                            if has_output or (inner_finish and output_started):
+                                output_started = True
+                                yield f"data: {inner}\n\n".encode("utf-8")
+            except _SSEFailure as exc:
+                failure = exc.failure
             if failure is not None:
                 status, last_detail = failure
                 invalid_input = _invalid_input(last_detail)
@@ -948,10 +899,7 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                     break
                 continue
             auth_manager.mark_account_success(account["id"])
-            prompt_t = int(usage.get("prompt_tokens") or 0)
-            completion_t = int(usage.get("completion_tokens") or 0)
-            total_t = int(usage.get("total_tokens") or (prompt_t + completion_t))
-            _log(api_key_info, account, model_name, True, prompt_t, completion_t, total_t, finish, 200, "", t0, usage=usage)
+            _log(api_key_info, account, model_name, True, *token_counts(usage), finish, 200, "", t0, usage=usage)
             for trailer in usage_trailers:
                 yield trailer
             if output_started:

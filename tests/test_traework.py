@@ -1596,6 +1596,53 @@ def trae_fallback_account(isolated_db, monkeypatch, tmp_path):
     return add
 
 
+@pytest.mark.parametrize("entry", ["provider", "chat"])
+@pytest.mark.parametrize("healthy_gate", ["eligible", "excluded", "cooling"])
+def test_trae_unpinned_pickers_exhaust_active_before_expired(
+    isolated_db, monkeypatch, entry, healthy_gate,
+):
+    from providers.traework import PROVIDER, chat
+    from providers.traework.token import TraeWorkAuthError
+
+    def add(uid, *, status="active", priority=0, expires_at=1):
+        return db.add_account({
+            "name": uid, "uid": uid, "provider": "traework", "status": status,
+            "priority": priority, "expires_at": expires_at,
+        })
+
+    stale = add("stale", priority=10)
+    healthy = add("healthy", expires_at=9_999_999_999_999)
+    excluded_expired = add("excluded-expired", status="expired")
+    cooling_expired = add("cooling-expired", status="expired")
+    expired = add("expired", status="expired")
+    exclude = {excluded_expired}
+    chat.auth_manager.mark_account_failure(cooling_expired, 429)
+    if healthy_gate == "excluded":
+        exclude.add(healthy)
+    elif healthy_gate == "cooling":
+        chat.auth_manager.mark_account_failure(healthy, 429)
+    original_exclude = set(exclude)
+    renewed = []
+
+    async def renew(account):
+        account_id = account["id"]
+        renewed.append(account_id)
+        if account_id == stale:
+            # Only the local exclusion prevents a second attempt in the
+            # expired sweep: the mocked failure does not record cooldown.
+            db.update_account(stale, {"status": "expired"})
+            raise TraeWorkAuthError("synthetic renewal failure", status=401, reauth=True)
+        assert account_id == expired
+        return {**account, "status": "active", "expires_at": 9_999_999_999_999}
+
+    monkeypatch.setattr(chat, "renew_account", renew)
+    pick = PROVIDER.pick_account_with_fallback if entry == "provider" else chat._pick
+    chosen = asyncio.run(pick(exclude))
+    assert chosen["id"] == (healthy if healthy_gate == "eligible" else expired)
+    assert renewed == ([stale] if healthy_gate == "eligible" else [stale, expired])
+    assert exclude == original_exclude
+
+
 @pytest.mark.parametrize("initial_status", ["active", "expired"])
 @pytest.mark.parametrize("status,body,category,cooldown", [
     pytest.param(400, _exchange_payload("invalid_token"), "auth", 30, id="confirmed-auth-400"),
@@ -1750,6 +1797,139 @@ def test_trae_http_rejection_after_successful_refresh(
     assert saved["total_requests"] == 1
     assert saved["access_token"] == "new-access" and saved["refresh_token"] == "new-refresh"
     assert saved["status"] == expected_status
+
+
+@pytest.mark.parametrize("endpoint", ["chat-json", "chat-stream", "quota", "checkin", "claim"])
+@pytest.mark.parametrize("wire_status,wire_body,renewal_fails", [
+    pytest.param(403, {}, False, id="bare-403"),
+    pytest.param(403, {"code": 1001}, False, id="403-with-quota-auth-code"),
+    pytest.param(401, {}, False, id="confirmed-expiry"),
+    pytest.param(429, {"code": 1001}, False, id="rate-limit"),
+    pytest.param(401, {}, True, id="renewal-failure"),
+])
+def test_trae_endpoint_auth_classification(
+    isolated_db, monkeypatch, mock_trae_http, endpoint, wire_status, wire_body, renewal_fails,
+):
+    from providers.traework import chat, llm_chat, quota, token
+
+    aid = db.add_account({
+        "name": "synthetic", "uid": "synthetic", "provider": "traework",
+        "access_token": "old", "expires_at": 9_999_999_999_999,
+        "extra": {"host": "https://mock.invalid"},
+    })
+    account = db.get_account(aid)
+    monkeypatch.setattr(chat.auth_manager, "_now", lambda: 100.0)
+    is_chat = endpoint.startswith("chat-")
+    path = {
+        "chat-json": llm_chat.LLM_CHAT_PATH, "chat-stream": llm_chat.LLM_CHAT_PATH,
+        "quota": quota.USAGE_PATH, "checkin": quota.CHECKIN_STATUS_PATH,
+        "claim": quota.CHECKIN_CLAIM_PATH,
+    }[endpoint]
+    calls = []
+    renewal_error = "ExchangeToken failed: HTTP 503 (upstream)"
+
+    async def refresh(row):
+        assert row["id"] == aid and row["access_token"] == "old"
+        calls.append("refresh")
+        if renewal_fails:
+            raise token.TraeWorkAuthError(renewal_error, status=503, category="upstream")
+        db.update_account(aid, {"access_token": "new"})
+        return db.get_account(aid)
+
+    def respond(request):
+        assert request.method == "POST"
+        actual = request.url.path
+        calls.append((actual, request.headers["authorization"]))
+        if endpoint == "claim" and actual == quota.CHECKIN_STATUS_PATH:
+            return httpx.Response(200, json={"checked_in": False})
+        assert actual == path
+        # 429 must win over even an auth-looking quota/check-in envelope.
+        return httpx.Response(wire_status, json=wire_body)
+
+    monkeypatch.setattr(chat, "refresh_account", refresh)
+    monkeypatch.setattr(quota, "refresh_account", refresh)
+    mock_trae_http(respond)
+    result_status = 503 if renewal_fails else wire_status
+    if is_chat:
+        kind, (status, body) = asyncio.run(chat.chat_completions({
+            "model": "auto", "messages": [{"role": "user", "content": "hi"}],
+            "stream": endpoint == "chat-stream",
+        }, None))
+        assert kind == "error" and status == result_status
+        if renewal_fails:
+            assert body["error"]["code"] == "account_unavailable"
+            assert body["error"]["message"] == renewal_error
+        else:
+            category = "rate_limit" if wire_status == 429 else "auth"
+            assert body["error"]["message"] == f"TraeWork upstream HTTP {wire_status} ({category})"
+        expected_state = (1, 105.0 if renewal_fails else 130.0, 100.0)
+        expected_status = "expired" if wire_status == 401 and not renewal_fails else "active"
+    else:
+        operation = {"quota": quota.fetch_quota, "checkin": quota.fetch_checkin, "claim": quota.claim_checkin}
+        result = asyncio.run(operation[endpoint](account))
+        diagnostic = renewal_error if renewal_fails else {
+            401: quota.LOGIN_EXPIRED,
+            403: quota.LOGIN_EXPIRED if wire_body else "HTTP 403",
+            429: "HTTP 429 (rate_limit)",
+        }[wire_status]
+        if endpoint == "quota":
+            assert not result.ok and result.account_id == aid and result.message == diagnostic
+        else:
+            assert not result["ok"] and result["account_id"] == aid
+            assert result["status_code"] == result_status and result["message"] == diagnostic
+        expected_state, expected_status = (0, 0.0, 0.0), "active"
+
+    expected_calls = [(quota.CHECKIN_STATUS_PATH, "Cloud-IDE-JWT old")] if endpoint == "claim" else []
+    expected_calls.append((path, "Cloud-IDE-JWT old"))
+    attempts_refresh = wire_status == 401 or (wire_status == 403 and (is_chat or bool(wire_body)))
+    if attempts_refresh:
+        expected_calls.append("refresh")
+        if not renewal_fails:
+            expected_calls.append((path, "Cloud-IDE-JWT new"))
+    assert calls == expected_calls
+    assert chat.auth_manager._failure_state(aid) == expected_state
+    saved = db.get_account(aid)
+    assert saved["status"] == expected_status
+    assert saved["access_token"] == ("new" if attempts_refresh and not renewal_fails else "old")
+
+
+@pytest.mark.parametrize("endpoint", ["quota", "checkin", "claim"])
+def test_trae_message_only_auth_rejection_after_refresh(monkeypatch, mock_trae_http, endpoint):
+    from providers.traework import quota
+
+    account = {"id": 99, "access_token": "old", "extra": {"host": "https://mock.invalid"}}
+    path = quota.USAGE_PATH if endpoint == "quota" else quota.CHECKIN_STATUS_PATH
+    attempts = []
+    renewals = []
+
+    def respond(request):
+        assert request.method == "POST" and request.url.host == "mock.invalid"
+        actual = request.url.path
+        attempts.append((actual, request.headers["authorization"]))
+        if endpoint == "claim" and actual == quota.CHECKIN_CLAIM_PATH:
+            return httpx.Response(200, json={"code": 0})
+        assert actual == path
+        return httpx.Response(200, json={"message": "not able to authenticate you"})
+
+    async def refresh(row):
+        renewals.append((row["id"], row["access_token"]))
+        return {**row, "access_token": "new"}
+
+    monkeypatch.setattr(quota, "refresh_account", refresh)
+    mock_trae_http(respond)
+    operation = {"quota": quota.fetch_quota, "checkin": quota.fetch_checkin, "claim": quota.claim_checkin}
+    result = asyncio.run(operation[endpoint](account))
+
+    assert renewals == [(99, "old")]
+    if endpoint == "claim":
+        assert quota.CHECKIN_CLAIM_PATH not in [request_path for request_path, _ in attempts]
+    assert attempts == [(path, "Cloud-IDE-JWT old"), (path, "Cloud-IDE-JWT new")]
+    if endpoint == "quota":
+        assert (result.ok, result.account_id, result.message) == (False, 99, quota.LOGIN_EXPIRED)
+    else:
+        assert (result["ok"], result["status_code"], result["message"]) == (False, 200, quota.LOGIN_EXPIRED)
+        assert result["account_id"] == 99
+        assert not result["claimed"]
 
 
 def test_exchange_2xx_non_dict_json_is_bounded_error(monkeypatch):

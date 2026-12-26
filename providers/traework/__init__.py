@@ -6,7 +6,6 @@ import logging
 from typing import Optional
 
 import auth_manager
-import database as db
 from providers.protocol import ChannelId, QuotaSnapshot
 from providers.traework import chat, quota, store
 from providers.traework.constants import CHANNEL_ID, DISPLAY_NAME, STATIC_MODELS
@@ -56,25 +55,10 @@ class TraeWorkProvider:
         if auth_manager.pinned_for(self.id) is not None:
             # A pinned hop owns exactly one account: never drift to a sibling.
             return self.pick_account(exclude_ids)
-        exclude = set(exclude_ids or ())
-        account = self.pick_account(exclude)
-        if account:
-            if not is_token_expired(account):
+        for account in chat._unpinned_candidates(exclude_ids or set(), self.pick_account):
+            if account.get("status") != "expired" and not is_token_expired(account):
                 return account
             renewed = await _try_renew_account(account)
-            if renewed is not None:
-                return renewed
-            # A failed renewal may have moved the active row to expired.
-            exclude.add(account["id"])
-        for row in db.list_accounts(provider=self.id):
-            account_id = row["id"]
-            if (
-                row.get("status") != "expired"
-                or account_id in exclude
-                or auth_manager.account_is_cooling_down(account_id)
-            ):
-                continue
-            renewed = await _try_renew_account(row)
             if renewed is not None:
                 return renewed
         return None

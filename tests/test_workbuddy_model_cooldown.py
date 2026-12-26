@@ -55,11 +55,13 @@ def upstream(monkeypatch):
     monkeypatch.setattr(proxy, "_retry_delay", retry_delay)
     monkeypatch.setattr(proxy, "_log_request", lambda *_args, **_kwargs: None)
 
-    def handler(request):
+    async def handler(request):
         aid = int(request.headers["X-Synthetic-Account"])
         model = json.loads(request.content).get("model")
         calls.append((aid, model))
         if aid == 1 and model == config.get("limited_model", HY) and config["limited"]:
+            if gate := config.get("limit_gate"):
+                await gate()
             headers = {"Retry-After": config["retry_after"]}
             if config["wire"] == "sse":
                 reply = config["reply"]
@@ -216,6 +218,31 @@ def test_sse_does_not_guess_model_limit_status(upstream, monkeypatch, stream, re
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("outer, inner", [(503, "429"), (429, "503"), (429, "429")])
+def test_sse_explicit_statuses_preserve_cooldown_scope(upstream, monkeypatch, stream, outer, inner):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    chat, _, calls, _, _, _, config = upstream
+    config.update(wire="bare_sse", reply={**LIMIT, "status": outer, "error": {"status": inner}})
+
+    async def scenario():
+        status, detail = await chat(HY, stream=stream)
+        assert status == int(inner)
+        assert detail["status"] == outer and detail["code"] == LIMIT["code"]
+        if outer != int(inner):
+            assert auth_manager.model_cooldowns("workbuddy", HY) == {}
+            assert auth_manager.account_is_cooling_down(1)
+            assert (await chat(DS, stream=stream))[0] == 503
+            assert calls == [(1, HY)]
+        else:
+            assert auth_manager.model_cooldowns("workbuddy", HY) == {1: 90.0}
+            assert not auth_manager.account_is_cooling_down(1)
+            assert (await chat(DS, stream=stream))[0] == 200
+            assert calls == [(1, HY), (1, DS)]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("body", [{}, {"model": None}, {"model": ""}])
 @pytest.mark.parametrize("wire", ["http", "bare_sse"])
 def test_collector_without_wire_model_keeps_account_slot(upstream, monkeypatch, body, wire):
@@ -279,40 +306,82 @@ def test_invalid_retry_after_does_not_shorten_saved_floor(upstream):
     assert auth_manager.model_cooldown_remaining("workbuddy", 1, HY) == 599.0
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_model_cooldown_entered_while_waiting_for_account_slot(upstream, monkeypatch, stream):
+@pytest.mark.parametrize("wire", ["http", "bare_sse"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+def test_model_cooldown_entered_while_waiting_for_account_slot(upstream, monkeypatch, stream, wire):
     monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
-    chat, rows, calls, _, _, _, _ = upstream
+    chat, _, calls, _, now, _, config = upstream
     monkeypatch.setattr(rate_limiter, "settings", lambda: {
         **rate_limiter.DEFAULT_SETTINGS, "rate_limit_max_concurrent": 1,
     })
     real_slot = rate_limiter.account_slot
+    real_mark = auth_manager.mark_model_rate_limit
+    writes = []
 
     async def scenario():
-        queued = asyncio.Event()
+        outbound = asyncio.Event()
+        release_response = asyncio.Event()
+        waiter_entered = asyncio.Event()
+        waiter_finished = asyncio.Event()
+        slot_owner = None
+
+        async def limit_gate():
+            outbound.set()
+            await release_response.wait()
 
         @asynccontextmanager
         async def observe_slot(account):
-            # The task cannot yield until the real limiter enqueues it and waits.
-            queued.set()
+            nonlocal slot_owner
+            first = not outbound.is_set()
+            if outbound.is_set() and not release_response.is_set():
+                # The real limiter enqueues this task before it next suspends.
+                waiter_entered.set()
             async with real_slot(account):
-                yield
+                slot_owner = asyncio.current_task()
+                try:
+                    yield
+                finally:
+                    slot_owner = None
+            if first:
+                # Force a handoff before the old holder can run post-slot code.
+                await waiter_finished.wait()
 
+        def record_mark(channel, account_id, model, seconds):
+            writes.append((slot_owner is asyncio.current_task(), channel, account_id, model, seconds))
+            return real_mark(channel, account_id, model, seconds)
+
+        async def queued_chat():
+            try:
+                return await chat(HY, stream=not stream)
+            finally:
+                waiter_finished.set()
+
+        config.update(wire=wire, limit_gate=limit_gate)
         monkeypatch.setattr(rate_limiter, "account_slot", observe_slot)
-        async with real_slot(rows[0]):
-            task = asyncio.create_task(chat(HY, stream=stream))
-            await asyncio.wait_for(queued.wait(), timeout=2)
-            # Simulate the 429 recorded by the request still holding this slot.
-            auth_manager.mark_model_rate_limit("workbuddy", 1, HY, 90.0)
+        monkeypatch.setattr(auth_manager, "mark_model_rate_limit", record_mark)
+        holder = asyncio.create_task(chat(HY, stream=stream))
+        await asyncio.wait_for(outbound.wait(), timeout=2)
+        waiter = asyncio.create_task(queued_chat())
+        await asyncio.wait_for(waiter_entered.wait(), timeout=2)
+        assert calls == [(1, HY)] and not holder.done() and not waiter.done()
+        release_response.set()
+        (first_status, _), (status, detail) = await asyncio.wait_for(
+            asyncio.gather(holder, waiter), timeout=2,
+        )
 
-        status, detail = await asyncio.wait_for(task, timeout=2)
-        assert status == 429
+        assert calls == [(1, HY)]
+        assert first_status == status == 429
         assert detail == {"error": {"status": 429, "type": "rate_limit_error", "code": "model_cooldown",
                                     "message": "Upstream model is cooling down. Retry in 90 seconds."}}
-        assert calls == []
+        assert writes == [(True, "workbuddy", 1, HY, 90.0)]
         assert not auth_manager.account_is_cooling_down(1)
-        assert auth_manager.model_cooldown_remaining("workbuddy", 1, HY) == 90.0
         assert (await chat(DS, stream=stream))[0] == 200
-        assert calls == [(1, DS)]
+        now[0] += 89
+        config["limited"] = False
+        assert (await chat(HY, stream=stream))[0] == 429
+        assert calls == [(1, HY), (1, DS)]
+        now[0] += 1
+        assert (await chat(HY, stream=stream))[0] == 200
+        assert calls == [(1, HY), (1, DS), (1, HY)]
 
     asyncio.run(scenario())

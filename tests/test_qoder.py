@@ -521,6 +521,90 @@ def test_chat_preserves_bounded_upstream_errors(monkeypatch, stream, wire, statu
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("wire,upstream_status,error_type,status,expected_code,is_quota", [
+    ("http", 402, "invalid_image", 400, "invalid_image", False),
+    ("sse", None, "invalid_image", 400, "invalid_image", False),
+    ("sse", 402, "invalid_image", 400, "invalid_image", False),
+    ("http", 402, "invalid_request_error", 402, "112", True),
+    ("sse", None, "invalid_request_error", 402, "112", True),
+    ("sse", 402, "invalid_request_error", 402, "112", True),
+    ("http", 400, "server_error", 400, "112", True),
+    ("sse", 400, "server_error", 400, "112", True),
+    ("http", 503, "server_error", 503, "112", False),
+    ("sse", 503, "server_error", 503, "112", False),
+])
+def test_quota_code_yields_to_specific_request_error(
+    monkeypatch, stream, wire, upstream_status, error_type, status, expected_code, is_quota,
+):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import httpx
+    from providers.qoder import chat
+
+    picks, failures, quota_reads, quota_writes = [], [], [], []
+
+    async def pick(channel, tried):
+        picks.append(set(tried))
+        return {"id": len(tried) + 1, "access_token": "synthetic-token"}
+
+    async def fetch_quota(account):
+        quota_reads.append(account["id"])
+        return SimpleNamespace(ok=True, unsupported=False, unit="credit", remaining=0)
+
+    def store_quota(account, **reading):
+        quota_writes.append((account["id"], reading))
+
+    @asynccontextmanager
+    async def slot(account):
+        yield
+
+    def respond(request):
+        error = {"error": {"code": "112", "type": error_type, "message": "Simulated rejection"}}
+        if wire == "http":
+            return httpx.Response(upstream_status, json=error)
+        event = error if upstream_status is None else {"statusCodeValue": upstream_status, "body": error}
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\n")
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_signed_request", lambda *args: ("https://upstream.test/chat", {}, b"{}"))
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 2)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failures.append(args))
+    monkeypatch.setattr(chat.qoder_quota, "fetch_quota", fetch_quota)
+    monkeypatch.setattr(chat.resource_sync, "store_quota_reading", store_quota)
+    monkeypatch.setattr(chat.db, "record_request", lambda record: None)
+
+    async def run():
+        kind, result = await chat.chat_completions("qoder", {"model": "auto", "stream": stream}, None)
+        if stream:
+            assert kind == "stream"
+            peeked, detail, _, rest = await router._peek_stream(result)
+            await rest.aclose()
+            assert peeked
+            return detail["error"]["status"], detail
+        assert kind == "error"
+        return result
+
+    actual_status, detail = asyncio.run(run())
+    assert (quota_reads, quota_writes) == (
+        ([1, 2], [(i, {"remaining": 0, "source": "qoder-upstream-quota"}) for i in (1, 2)])
+        if is_quota else ([], [])
+    )
+    retryable = is_quota or status == 503
+    assert picks == ([set(), {1}] if retryable else [set()])
+    failure_status = 402 if wire == "sse" and is_quota else status
+    expected_failures = [(1, failure_status), (2, failure_status)] if retryable and (wire == "http" or is_quota) else []
+    assert failures == expected_failures
+    assert actual_status == status
+    assert detail == {"error": {"status": status, "code": expected_code, "type": error_type,
+                                "message": "Simulated rejection"}}
+    assert router._responses_error_is_retryable(actual_status, detail, channel="qoder") is retryable
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status,code,error_type,rotate", [
     (400, None, None, True),
     (400, "new_quota_code", "server_error", True),
