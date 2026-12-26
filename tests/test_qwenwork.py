@@ -998,7 +998,7 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     "reviewer", "late-trailer", "partial-trailer", "multiple", "failure",
     "trimmed-trailer-details", "zero-credit", "nested-types",
     "no-final-anchor-trailer", "no-final-anchor-empty-delta", "never-had-an-anchor",
-    "credit-anchor", "invalid-inner-metrics", "invalid-trailer-credits",
+    "credit-anchor", "invalid-inner-metrics", "float-inner-zero", "invalid-trailer-credits",
 ])
 def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
     from contextlib import asynccontextmanager
@@ -1090,6 +1090,18 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
         }}
         source = [{**json.loads(_qwenwork_envelope(inner)), "usage": expected}, "[DONE]"]
         expected_frames = [{**content, "usage": expected}]
+    elif case == "float-inner-zero":
+        content["usage"] = {"prompt_tokens": 10, "completion_tokens": 7}
+        empty["usage"] = counts(10, 6)
+        last_content = {"choices": [{"delta": {"content": " again"}}], "usage": {"completion_tokens": 0.0}}
+        envelope = {**json.loads(_qwenwork_envelope(last_content)), "usage": {"completion_tokens": 0}}
+        source = [content, empty, envelope, "[DONE]"]
+        expected = counts(10, 6, completion_tokens=0)
+        expected_frames = [
+            content,
+            {**last_content, "usage": {"completion_tokens": 0}},
+            {"choices": [], "usage": {"completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 6}}},
+        ]
     elif case == "invalid-trailer-credits":
         content["usage"] = {"credit": "0.50", "points_consumed": 1.25}
         expected = {**content["usage"], **trailer["usage"]}
@@ -1131,8 +1143,16 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
     monkeypatch.setattr(chat.db, "record_request", records.append)
     monkeypatch.setattr(chat, "_log", log_with_usage)
 
+    def assert_integer_zero(usage):
+        count = usage["completion_tokens"]
+        assert type(count) is int and count == 0
+
     async def run():
         kind, result = await chat.chat_completions({"model": "deepseek-flash"}, None)
+        if case == "float-inner-zero":
+            assert kind == "json"
+            assert_integer_zero(result["usage"])
+            assert result["usage"]["prompt_tokens_details"] == {"cached_tokens": 6}
         if case == "failure":
             assert kind == "error"
             assert result[0] == 429
@@ -1143,6 +1163,11 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
         kind, result = await chat.chat_completions({"model": "deepseek-flash", "stream": True}, None)
         assert kind == "stream"
         frames = [frame async for frame in result]
+        if case == "float-inner-zero":
+            # Inspect the wire before the reader can sanitize invalid counts.
+            for frame in frames[1:3]:
+                assert_integer_zero(json.loads(frame.removeprefix(b"data: "))["usage"])
+            assert json.loads(frames[2].removeprefix(b"data: "))["usage"]["prompt_tokens_details"] == {"cached_tokens": 6}
         if case != "failure":
             response = httpx.Response(200, content=b"".join(frames))
             async for chunk in chat._read_sse(response, (), streaming=True):
@@ -1161,6 +1186,10 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
         return
 
     assert logged_usage == [expected, expected]
+    if case == "float-inner-zero":
+        for usage in [client_usage.usage, *logged_usage]:
+            assert_integer_zero(usage)
+            assert usage["prompt_tokens_details"] == {"cached_tokens": 6}
     assert [(row["stream"], row["status_code"]) for row in records] == [(0, 200), (1, 200)]
     for row in records:
         assert row["increment_usage"]
@@ -1185,6 +1214,20 @@ def test_qwenwork_interleaved_usage(monkeypatch, isolated_db, case):
         assert client_usage.counts == before.counts
         assert credit_amount(client_usage.usage) == credit_amount(before.usage)
         assert client_usage.usage["prompt_tokens_details"] == {"cached_tokens": 6}
+
+
+@pytest.mark.parametrize(("usage", "expected"), [
+    ({"completion_tokens": 0.0, "prompt_tokens": 0}, ("prompt_tokens", 0)),
+    ({"credit": False, "points_consumed": "1.25"}, ("points_consumed", "1.25")),
+    ({"completion_tokens": 0.0, "credit": False}, ("total_tokens", 17)),
+])
+def test_qwenwork_usage_anchor_skips_invalid_candidates(usage, expected):
+    from providers.qwenwork.chat import _usage_anchor
+
+    # _read_sse normally cleans these values before anchor selection.
+    anchor = _usage_anchor(usage, ("total_tokens", 17))
+    assert anchor == expected
+    assert type(anchor[1]) is type(expected[1])
 
 
 def test_static_models_include_live_and_legacy_ids():

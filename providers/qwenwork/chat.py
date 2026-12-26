@@ -517,7 +517,6 @@ _CHUNK_KEYS = frozenset({"usage", "choices", "id", "object", "created", "model",
 _COMPLETION_OBJECTS = ("chat.completion.chunk", "chat.completion")
 _TOKEN_COUNT_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens")
 _CREDIT_KEYS = ("credit", "points_consumed")
-_USAGE_ANCHOR_KEYS = frozenset(_TOKEN_COUNT_KEYS + _CREDIT_KEYS)
 
 
 def _is_empty_envelope(item: dict) -> bool:
@@ -566,7 +565,13 @@ def _same_json(left, right) -> bool:
 
 
 def _with_usage(item: dict, text: str, usage: dict) -> tuple[dict, str]:
-    if ("usage" not in item and not usage) or _same_json(item.get("usage"), usage):
+    original = item.get("usage")
+    # Top-level token counts must retain their cleaned type even when 0.0 == 0.
+    if ("usage" not in item and not usage) or (
+        _same_json(original, usage) and all(
+            key not in usage or type(original[key]) is type(usage[key]) for key in _TOKEN_COUNT_KEYS
+        )
+    ):
         return item, text
     item = dict(item)
     if usage:
@@ -888,6 +893,16 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
     return last_error
 
 
+def _usage_anchor(usage: dict, previous: tuple[str, object] | None) -> tuple[str, object] | None:
+    # Keep the first valid candidate in this frame, or the last valid source anchor.
+    for key, value in usage.items():
+        if key in _TOKEN_COUNT_KEYS and _is_token_count(value):
+            return key, value
+        if key in _CREDIT_KEYS and credit_amount({key: value}) is not None:
+            return key, value
+    return previous
+
+
 def _usage_frame(item: dict, text: str, usage: dict, anchor: tuple[str, object] | None) -> bytes | None:
     if not usage:
         return None
@@ -941,9 +956,7 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                             frame_usage = item.get("usage")
                             frame_usage = frame_usage if isinstance(frame_usage, dict) else {}
                             usage.update(frame_usage)
-                            # Keep a real value from the last frame with any valid anchor.
-                            anchor = next(((key, value) for key, value in frame_usage.items()
-                                           if key in _USAGE_ANCHOR_KEYS), anchor)
+                            anchor = _usage_anchor(frame_usage, anchor)
                             if choice is None:
                                 # Do not expose trailers from an attempt that may still fail.
                                 pending_usage.update(dict.fromkeys(frame_usage, len(usage_trailers)))
