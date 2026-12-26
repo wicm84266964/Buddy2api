@@ -1719,6 +1719,7 @@ async def _stream_upstream(
             if upstream_detail is not None and (
                 (ruled is not None and ruled[0] == "stop")
                 or (wire_status != 502 and _wire_http_status(upstream_detail) is None)
+                or (wire_status in (429, 503) and isinstance(upstream_detail.get("error"), dict))
             ):
                 # Report remapped request errors and inferred statuses; otherwise
                 # keep the original envelope, even if it has no nested error.

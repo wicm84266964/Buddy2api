@@ -178,3 +178,30 @@ def test_post_output_error_never_rotates_or_marks_success(workbuddy, fields):
     assert frames[1]["choices"][0]["delta"] == fields
     assert frames[2]["error"]["message"] == "late failure"
     assert len(frames) == 3 and b"fallback" not in result
+
+
+@pytest.mark.parametrize("emitted", [False, True], ids=["pre-output", "post-output"])
+def test_bare_model_throttle_respects_output_barrier(workbuddy, monkeypatch, emitted):
+    run, attempts, successes, failures, _ = workbuddy
+    limits = []
+    monkeypatch.setattr(auth_manager, "mark_model_rate_limit", lambda *args: limits.append(args))
+    envelope = {"code": 11140, "msg": "The model provider is rate-limiting requests."}
+    body = _sse({**_delta(role="assistant"), "id": "first-hop"}) * 32
+    if emitted:
+        body += _sse(_delta(content="partial-output"))
+    first = httpx.Response(200, content=body + _sse(envelope) + DONE, headers={"Retry-After": "90"})
+
+    kind, result = run(first, stream=True)
+
+    assert kind == "stream"
+    assert limits == [("workbuddy", 1, "auto", 90.0)]
+    assert failures == []
+    if emitted:
+        assert attempts == [1] and successes == []
+        assert b"partial-output" in result and b"fallback" not in result
+        frames = [json.loads(line[6:]) for line in result.splitlines() if line.startswith(b"data: {")]
+        assert frames[-1]["error"]["status"] == 429
+        assert frames[-1]["code"] == envelope["code"]
+    else:
+        assert attempts == [1, 2] and successes == [2]
+        assert b"first-hop" not in result and b"fallback" in result
