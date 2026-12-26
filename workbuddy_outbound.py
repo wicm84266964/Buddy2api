@@ -7,10 +7,12 @@ off with CB_GATEWAY_SANITIZE_FINGERPRINTS=off. A miss leaves the body unchanged.
 from __future__ import annotations
 
 import copy
+import math
 import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 _OFF = {"0", "off", "false", "none", "no"}
 
@@ -154,6 +156,37 @@ def account_rule(status: int, detail) -> tuple[str, int, dict, str] | None:
     if code in _ROTATE_CODES:
         return ("rotate", status or 429, _detail_of(detail), "upstream_http")
     return None
+
+
+def is_model_rate_limit(status: int, detail) -> bool:
+    """Only the known WorkBuddy model-provider rejection narrows a 429."""
+    return status == 429 and has_model_rate_limit_signature(detail)
+
+
+def has_model_rate_limit_signature(detail) -> bool:
+    code, text = _primary_code(detail)
+    return code == 11140 and text.strip().rstrip(".").casefold() == (
+        "the model provider is rate-limiting requests"
+    )
+
+
+def retry_after_seconds(value: str | None) -> float:
+    """Parse a finite retry floor; invalid values use the caller's backoff."""
+    if not value:
+        return 0.0
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            seconds = float(value)
+        else:
+            moment = parsedate_to_datetime(value)
+            # Legacy asctime HTTP-dates omit the zone but are also UTC.
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            seconds = moment.timestamp() - time.time()
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+    return max(0.0, seconds) if math.isfinite(seconds) else 0.0
 
 
 # Upstream advertises the exact moment a quota window rolls over, e.g.

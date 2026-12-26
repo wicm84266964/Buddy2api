@@ -12,9 +12,11 @@ proxy.py — 请求代理转发
 
 import asyncio
 import json
+import math
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Optional
 
 import httpx
@@ -160,7 +162,7 @@ def _is_tool_stall(body: dict, finish_reason, tool_calls: bool, text: str) -> bo
 
 
 def _is_retryable_status(status: int) -> bool:
-    return status in RETRYABLE_STATUS_CODES or status in {401, 403}
+    return status in RETRYABLE_STATUS_CODES or status in {401, 402, 403}
 
 
 def _context_account_rule(status: int, detail, body: dict):
@@ -175,23 +177,98 @@ def _context_account_rule(status: int, detail, body: dict):
     return None
 
 
-def _apply_account_rule(account_id: int, status: int, detail, body: dict | None = None):
-    """Apply a request or account decision before falling back to HTTP status."""
+def _workbuddy_error_rule(status: int, detail, body: dict | None):
+    from router import _classify_error
+
     ruled = workbuddy_outbound.account_rule(status, detail)
     if status in (429, 503) and ruled and ruled[3] == "context_length_exceeded":
         return None
+    if ruled is not None:
+        return ruled
+    if body is not None and status != 402:
+        ruled = _context_account_rule(status, detail, body)
+        if ruled is not None:
+            return ruled
+    _, retryable = _classify_error(status, detail, channel="workbuddy")
+    if not retryable:
+        return "stop", status, detail, _failure_from_detail(detail, status)
+    if not _is_retryable_status(status):
+        # A specific account error can make even a generic HTTP 400 retryable.
+        return "retry", status, detail, _failure_from_detail(detail, status)
+    return None
+
+
+def _apply_account_rule(account_id: int, status: int, detail, body: dict | None = None,
+                        *, model_limited: bool = False, retry_after: float = 0.0):
+    """Apply a request or account decision before falling back to HTTP status."""
+    if model_limited:
+        # The transport already recorded Retry-After. Never infer model scope
+        # here from a response status or a normalized client envelope.
+        return "rotate", status, detail, FAILURE_UPSTREAM_HTTP
+    ruled = _workbuddy_error_rule(status, detail, body)
     if ruled is None:
-        return _context_account_rule(status, detail, body) if body is not None else None
+        return None
     action, client_status, client_detail, failure = ruled
     if action == "expire":
         auth_manager.mark_account_failure(account_id, 401)
     elif action == "rotate":
-        # A quota envelope (6004) tells us when the window rolls over; feeding
-        # that in stops the gateway from re-trying a drained account every 30s.
-        auth_manager.mark_account_failure(
-            account_id, 429, cooldown_hint=workbuddy_outbound.quota_reset_seconds(detail)
-        )
+        # A quota reset or Retry-After may delay rotation back to this account.
+        reset = workbuddy_outbound.quota_reset_seconds(detail) or 0.0
+        auth_manager.mark_account_failure(account_id, 429, cooldown_hint=max(reset, retry_after) or None)
+    elif action == "retry":
+        auth_manager.mark_account_failure(account_id, client_status)
     return action, client_status, client_detail, failure
+
+
+def _remember_model_limit(channel: str, account: dict, model: str,
+                          detail: dict, response: httpx.Response) -> dict:
+    floor = workbuddy_outbound.retry_after_seconds(response.headers.get("Retry-After"))
+    reset = workbuddy_outbound.quota_reset_seconds(detail) or 0.0
+    auth_manager.mark_model_rate_limit(channel, account["id"], model, max(floor, reset))
+    # SSE failover reads the status from the nested object. Preserve the
+    # Tencent envelope (including code and message) as well.
+    error = detail.get("error")
+    error = error if isinstance(error, dict) else {}
+    return {**detail, "error": {"message": detail.get("msg") or detail.get("message"),
+                                **error, "status": 429}}
+
+
+def _model_cooldown_detail(remaining: float) -> dict:
+    seconds = math.ceil(remaining)
+    return {"error": {"status": 429, "type": "rate_limit_error", "code": "model_cooldown",
+                      "message": f"Upstream model is cooling down. Retry in {seconds} seconds."}}
+
+
+async def _pick_for_model(tried_ids: set[int], channel: str, model: str):
+    blocked = auth_manager.model_cooldowns(channel, model)
+    pinned = auth_manager.pinned_for(channel)
+    if pinned is not None:
+        aid = int(pinned["id"])
+        blocked = {aid: blocked[aid]} if aid in blocked and aid not in tried_ids else {}
+    account = await auth_manager.pick_account_with_fallback(tried_ids | blocked.keys(), provider=channel)
+    return account, min(blocked.values(), default=0.0)
+
+
+# Private collector result tags, never part of a public error envelope.
+_LOCAL_MODEL_COOLDOWN = object()
+_UPSTREAM_MODEL_LIMIT = object()
+
+
+class _ModelCoolingDown(Exception):
+    def __init__(self, remaining: float):
+        self.detail = _model_cooldown_detail(remaining)
+
+
+@asynccontextmanager
+async def _model_slot(channel: str, account: dict, model: str | None):
+    async with rate_limiter.account_slot(account):
+        if model:
+            # A different request may observe a 429 while this one waits for the
+            # existing per-account slot. Recheck before sending anything upstream.
+            remaining = auth_manager.model_cooldown_remaining(channel, account["id"], model)
+            if remaining:
+                raise _ModelCoolingDown(remaining)
+        yield
 
 
 def _format_httpx_error(exc: BaseException) -> str:
@@ -223,7 +300,7 @@ def _failure_from_detail(detail, status: int) -> str:
         error = detail.get("error") if isinstance(detail.get("error"), dict) else detail
         if isinstance(error, dict):
             code = error.get("code")
-            if code in FAILURE_CLASSES:
+            if isinstance(code, str) and code in FAILURE_CLASSES:
                 return str(code)
     if status in RETRYABLE_STATUS_CODES or status >= 500:
         return FAILURE_UPSTREAM_HTTP
@@ -544,15 +621,71 @@ def _err_sse_event(raw: bytes, status: int, failure: str | None = None) -> bytes
     return event.encode("utf-8")
 
 
-def _wire_status(obj):
-    error = obj.get("error") if isinstance(obj, dict) else None
-    for node in (error, obj):
-        if isinstance(node, dict):
-            for key in ("status", "code"):
-                value = str(node.get(key))
-                if value in ("429", "503"):
-                    return int(value)
-    return 502
+def _wire_http_statuses(obj) -> tuple[int, ...]:
+    from router import _error_fields, _http_error_status
+
+    if not isinstance(obj, dict):
+        return ()
+    error = _error_fields(obj)
+    candidates = (
+        error.get("status"), error.get("status_code"), obj.get("status"), obj.get("status_code"),
+        error.get("statusCode"), obj.get("statusCode"), error.get("code"), obj.get("code"),
+    )
+    return tuple(status for candidate in candidates if (status := _http_error_status(candidate)) is not None)
+
+
+def _has_wire_status_field(obj) -> bool:
+    return isinstance(obj, dict) and any(
+        any(key in node for key in ("status", "status_code", "statusCode"))
+        for node in (obj, obj.get("error")) if isinstance(node, dict)
+    )
+
+
+def _wire_status(obj, statuses: tuple[int, ...] | None = None) -> int:
+    from router import _classify_error
+
+    statuses = _wire_http_statuses(obj) if statuses is None else statuses
+    # Preserve response precedence without discarding conflicts for the policy below.
+    status = next((value for value in statuses if value in (429, 503)), statuses[0] if statuses else None)
+    if status is None and not _has_wire_status_field(obj) and workbuddy_outbound.has_model_rate_limit_signature(obj):
+        return 429
+    # A Tencent rotation envelope is an account condition rather than an
+    # invalid request, even when the SSE payload carries a generic 400.
+    if status == 400 and _is_tencent_rotation(obj):
+        return 502
+    return _classify_error(status, obj, channel="workbuddy")[0]
+
+
+def _statuses_allow_model_limit(obj, statuses: tuple[int, ...]) -> bool:
+    return all(value == 429 for value in statuses) if statuses else not _has_wire_status_field(obj)
+
+
+def _wire_error_policy(obj) -> tuple[int, bool]:
+    """Return the response status and whether the raw SSE permits model-only backoff."""
+    statuses = _wire_http_statuses(obj)
+    status = _wire_status(obj, statuses)
+    return status, _statuses_allow_model_limit(obj, statuses) and workbuddy_outbound.is_model_rate_limit(status, obj)
+
+
+def _http_model_limit_policy(response: httpx.Response, detail: dict) -> tuple[bool, float]:
+    """Return model scope or a Retry-After floor for the conflicting HTTP reply."""
+    if not workbuddy_outbound.is_model_rate_limit(response.status_code, detail):
+        return False, 0.0
+    if _statuses_allow_model_limit(detail, _wire_http_statuses(detail)):
+        return True, 0.0
+    return False, workbuddy_outbound.retry_after_seconds(response.headers.get("Retry-After"))
+
+
+def _is_tencent_rotation(detail) -> bool:
+    ruled = workbuddy_outbound.account_rule(502, detail)
+    return ruled is not None and ruled[0] == "rotate"
+
+
+def _with_sse_status(detail: dict, status: int) -> dict:
+    error = detail.get("error")
+    if not isinstance(error, dict):
+        error = detail if error is None else {"message": error}
+    return {**detail, "error": {**error, "status": status}}
 
 
 def _wire_error(obj):
@@ -562,8 +695,11 @@ def _wire_error(obj):
             from context_budget import is_context_rejection
             if is_context_rejection(200, obj, prompt_tokens=0):
                 return True
-        return obj.get("error") is not None or any(
-            obj.get(key) not in (None, 0, "0", "") for key in ("code", "errCode", "error_code")
+        return (
+            obj.get("error") is not None
+            or any(obj.get(key) not in (None, 0, "0", "") for key in ("code", "errCode", "error_code"))
+            or _wire_http_statuses(obj)
+            or (obj.get("type") and _wire_status(obj) != 502)
         )
     return False
 
@@ -617,6 +753,9 @@ def _has_terminal_choice(payload: dict) -> bool:
 
 
 _MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024
+# Leave one chunk and ample byte headroom for the router to see the first output.
+_MAX_SSE_PRELUDE_EVENTS = 7
+_MAX_SSE_PRELUDE_BYTES = 256 * 1024
 
 
 class _ChatStreamObserver:
@@ -1081,8 +1220,10 @@ async def _json_chat_with_stall_retry(
 
     attempt = 0
     while attempt < _failover_cap():
-        account = await auth_manager.pick_account_with_fallback(tried_ids, provider=provider)
+        account, remaining = await _pick_for_model(tried_ids, provider, body["model"])
         if not account:
+            if remaining and last_error is None:
+                last_error = ("error", (429, _model_cooldown_detail(remaining)))
             break
         if account["id"] in tried_ids:
             # The picker is supposed to honour `tried_ids`; if it hands back an
@@ -1120,10 +1261,10 @@ async def _json_chat_with_stall_retry(
                     retry_result = await _collect_stream(
                         url, headers, retry_body, account, api_key_info, model_name, retry_t0
                     )
-                    if retry_result[0] == "error":
+                    if retry_result[0] in ("error", _LOCAL_MODEL_COOLDOWN, _UPSTREAM_MODEL_LIMIT):
                         status, detail = retry_result[1]
                         if _context_account_rule(status, detail, body):
-                            return retry_result
+                            return ("error", (status, detail))
                         if status in (429, 503):
                             result = retry_result
                     if retry_result[0] == "json":
@@ -1136,10 +1277,14 @@ async def _json_chat_with_stall_retry(
                 auth_manager.mark_account_success(account["id"])
                 return result
 
-        last_error = result
-        err_status = result[1][0]
-        detail = result[1][1]
-        ruled = _apply_account_rule(account["id"], err_status, detail, body)
+        local_model_cooldown = result[0] is _LOCAL_MODEL_COOLDOWN
+        model_limited = result[0] is _UPSTREAM_MODEL_LIMIT
+        err_status, detail = result[1]
+        retry_after = result[2] if len(result) > 2 else 0.0
+        result = last_error = ("error", (err_status, detail))
+        ruled = None if local_model_cooldown else _apply_account_rule(
+            account["id"], err_status, detail, body, model_limited=model_limited, retry_after=retry_after,
+        )
         if ruled is not None:
             action, client_status, client_detail, failure = ruled
             last_error = ("error", (client_status, client_detail))
@@ -1159,7 +1304,8 @@ async def _json_chat_with_stall_retry(
             await _retry_delay(attempt)
             attempt += 1
             continue
-        auth_manager.mark_account_failure(account["id"], err_status)
+        if not local_model_cooldown:
+            auth_manager.mark_account_failure(account["id"], err_status)
         will_retry = _is_retryable_status(err_status) and attempt < _failover_cap() - 1
         error_message = detail
         if isinstance(detail, dict):
@@ -1193,9 +1339,7 @@ async def _stream_collected_with_stall_retry(
     if result[0] == "error":
         status, detail = result[1]
         if isinstance(detail, dict):
-            if status in (429, 503) and isinstance(detail.get("error"), dict):
-                detail = {**detail, "error": {**detail["error"], "status": status}}
-            yield _json_sse_event(detail)
+            yield _json_sse_event(_with_sse_status(detail, status))
             yield b"data: [DONE]\n\n"
         else:
             yield _err_sse_event(str(detail).encode("utf-8"), status)
@@ -1330,6 +1474,8 @@ async def _stream_upstream(
     provider: str = "workbuddy",
 ) -> AsyncGenerator[bytes, None]:
     """Stream upstream SSE with pre-output account failover and backoff."""
+    from router import _has_stream_output
+
     tried_ids: set[int] = set()
     conversation_id = (
         api_key_info.get("_conversation_id") if isinstance(api_key_info, dict) else ""
@@ -1344,8 +1490,12 @@ async def _stream_upstream(
 
     attempt = 0
     while attempt < _failover_cap():
-        account = await auth_manager.pick_account_with_fallback(tried_ids, provider=provider)
+        account, remaining = await _pick_for_model(tried_ids, provider, body["model"])
         if not account:
+            if remaining and last_account is None:
+                yield _json_sse_event(_model_cooldown_detail(remaining))
+                yield b"data: [DONE]\n\n"
+                return
             break
         if account["id"] in tried_ids:
             # See the note in the non-stream loop: never burn the cap re-trying an
@@ -1388,9 +1538,42 @@ async def _stream_upstream(
         observer = _ChatStreamObserver(body.get("model") or model_name, body.get("n", 1))
         decoder = _SSEEventDecoder()
         output_started = False
+        prelude: list[bytes] = []
+        prelude_bytes = 0
         pending_terminal_events: list[bytes] = []
         pending_terminal_bytes = 0
         stop_reading = False
+        upstream_detail = None
+        ruled = None
+        wire_status = 502
+
+        def forward_event(data: bytes):
+            nonlocal output_started, prelude_bytes, pending_terminal_bytes
+            obj = observer.observe_event(data)
+            if obj is None:
+                return
+            encoded = _json_sse_event(obj)
+            if pending_terminal_events or _has_terminal_choice(obj):
+                # Keep the existing completion validation before exposing terminal frames.
+                pending_terminal_bytes += len(encoded)
+                if pending_terminal_bytes > _MAX_SSE_EVENT_BYTES:
+                    observer.parser_error = "The upstream terminal SSE events exceeded the 8 MiB limit."
+                else:
+                    pending_terminal_events.append(encoded)
+            elif output_started:
+                yield encoded
+            elif _has_stream_output(obj):
+                output_started = True
+                yield from prelude
+                prelude.clear()
+                yield encoded
+            elif (
+                len(prelude) < _MAX_SSE_PRELUDE_EVENTS
+                and prelude_bytes + len(encoded) <= _MAX_SSE_PRELUDE_BYTES
+            ):
+                # Drop excess metadata, never lock the hop just because the buffer is full.
+                prelude.append(encoded)
+                prelude_bytes += len(encoded)
 
         try:
             timeout = httpx.Timeout(
@@ -1399,13 +1582,21 @@ async def _stream_upstream(
                 write=30,
                 pool=10,
             )
-            async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
+            async with _model_slot(provider, account, body["model"]), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
                 async with client.stream("POST", url, headers=headers, json=body) as response:
                     if response.status_code != 200:
                         raw_error = await response.aread()
                         failure, http_msg = _classify_http_status(response.status_code, raw_error)
                         parsed = _safe_err(raw_error, response.status_code)
-                        ruled = _apply_account_rule(account["id"], response.status_code, parsed, body)
+                        model_limited, retry_after = (
+                            _http_model_limit_policy(response, parsed) if body["model"] else (False, 0.0)
+                        )
+                        if model_limited:
+                            parsed = _remember_model_limit(provider, account, body["model"], parsed, response)
+                        ruled = _apply_account_rule(
+                            account["id"], response.status_code, parsed, body,
+                            model_limited=model_limited, retry_after=retry_after,
+                        )
                         if ruled is not None:
                             action, client_status, client_detail, ruled_failure = ruled
                             message = http_msg
@@ -1414,7 +1605,9 @@ async def _stream_upstream(
                                 if isinstance(error_data, dict) and error_data.get("message"):
                                     message = str(error_data["message"])
                             last_error = message.encode("utf-8")
-                            last_error_event = client_detail if isinstance(client_detail, dict) else None
+                            last_error_event = (
+                                _with_sse_status(client_detail, client_status) if isinstance(client_detail, dict) else None
+                            )
                             last_status = client_status
                             last_failure = ruled_failure
                             if action == "stop" or attempt >= _failover_cap() - 1:
@@ -1475,19 +1668,8 @@ async def _stream_upstream(
                         if not chunk:
                             continue
                         for data in decoder.feed(chunk):
-                            obj = observer.observe_event(data)
-                            if obj is not None and not obj.get("error"):
-                                encoded = _json_sse_event(obj)
-                                if pending_terminal_events or _has_terminal_choice(obj):
-                                    pending_terminal_events.append(encoded)
-                                    pending_terminal_bytes += len(encoded)
-                                    if pending_terminal_bytes > _MAX_SSE_EVENT_BYTES:
-                                        observer.parser_error = (
-                                            "The upstream terminal SSE events exceeded the 8 MiB limit."
-                                        )
-                                else:
-                                    output_started = True
-                                    yield encoded
+                            for event in forward_event(data):
+                                yield event
                             if (
                                 observer.seen_done
                                 or observer.parser_error
@@ -1501,6 +1683,33 @@ async def _stream_upstream(
                             stop_reading = True
                         if stop_reading:
                             break
+                    if not stop_reading:
+                        for data in decoder.finish():
+                            for event in forward_event(data):
+                                yield event
+                            if (
+                                observer.seen_done or observer.parser_error
+                                or observer.malformed_data_event or observer.upstream_error
+                            ):
+                                break
+                    # Record an in-band limit before releasing the slot to queued requests.
+                    upstream_detail = observer.upstream_error_event
+                    if upstream_detail is not None:
+                        wire_status, model_limited = _wire_error_policy(upstream_detail)
+                        model_limited = model_limited and bool(body["model"])
+                        if model_limited:
+                            upstream_detail = _remember_model_limit(
+                                provider, account, body["model"], upstream_detail, response,
+                            )
+                        ruled = _apply_account_rule(
+                            account["id"], wire_status, upstream_detail, body, model_limited=model_limited,
+                        )
+        except _ModelCoolingDown as exc:
+            last_error_event = exc.detail
+            last_status = 429
+            last_failure = FAILURE_UPSTREAM_HTTP
+            attempt += 1
+            continue
         except httpx.HTTPError as exc:
             failure = FAILURE_UPSTREAM_DISCONNECT
             http_msg = _format_httpx_error(exc)
@@ -1531,53 +1740,32 @@ async def _stream_upstream(
             yield _err_sse_event(last_error, 502, failure)
             return
 
-        if not stop_reading:
-            for data in decoder.finish():
-                obj = observer.observe_event(data)
-                if obj is not None and not obj.get("error"):
-                    encoded = _json_sse_event(obj)
-                    if pending_terminal_events or _has_terminal_choice(obj):
-                        pending_terminal_events.append(encoded)
-                        pending_terminal_bytes += len(encoded)
-                        if pending_terminal_bytes > _MAX_SSE_EVENT_BYTES:
-                            observer.parser_error = (
-                                "The upstream terminal SSE events exceeded the 8 MiB limit."
-                            )
-                    else:
-                        output_started = True
-                        yield encoded
         if decoder.parser_error and not observer.seen_done:
             observer.parser_error = decoder.parser_error
 
         eof_error = observer.eof_error()
         if eof_error:
-            upstream_detail = observer.upstream_error_event
-            wire_status = _wire_status(upstream_detail)
-            if wire_status in (429, 503) and isinstance(upstream_detail.get("error"), dict):
-                upstream_detail["error"]["status"] = wire_status
-            ruled = workbuddy_outbound.account_rule(wire_status, upstream_detail)
-            if ruled is None and upstream_detail is not None:
-                ruled = _context_account_rule(wire_status, upstream_detail, body)
-            if ruled is not None and ruled[0] == "stop":
-                _, status, detail, failure = ruled
-                _log_request(
-                    api_key_info, account, model_name, True,
-                    0, 0, 0, 0, failure, status, _failure_log_message(failure, eof_error), t0,
-                )
-                yield _json_sse_event(detail)
-                yield b"data: [DONE]\n\n"
-                return
             failure = _classify_stream_eof(observer, eof_error)
-            last_error = (
-                json.dumps(observer.upstream_error_event, ensure_ascii=False).encode("utf-8")
-                if observer.upstream_error_event is not None
-                else eof_error.encode("utf-8")
-            )
-            last_error_event = observer.upstream_error_event
+            if ruled is None:
+                auth_manager.mark_account_failure(account["id"], wire_status)
+            else:
+                _, wire_status, upstream_detail, failure = ruled
+            if upstream_detail is not None and (
+                (ruled is not None and ruled[0] == "stop")
+                or (wire_status != 502 and not _wire_http_statuses(upstream_detail))
+                or (wire_status in (429, 503) and isinstance(upstream_detail.get("error"), dict))
+            ):
+                # Report remapped request errors and inferred statuses; otherwise
+                # keep the original envelope, even if it has no nested error.
+                upstream_detail = _with_sse_status(upstream_detail, wire_status)
+            last_error = eof_error.encode("utf-8")
+            last_error_event = upstream_detail
             last_status = wire_status
             last_failure = failure
-            auth_manager.mark_account_failure(account["id"], wire_status)
-            if not output_started and attempt < _failover_cap() - 1:
+            if (
+                not output_started and (ruled is None or ruled[0] != "stop")
+                and attempt < _failover_cap() - 1
+            ):
                 pending_retry_log = {
                     "account": account,
                     "prompt_tokens": observer.usage.get("prompt_tokens", 0),
@@ -1600,8 +1788,8 @@ async def _stream_upstream(
                 observer.usage.get("credit", 0),
                 failure, wire_status, _failure_log_message(failure, eof_error), t0,
             )
-            if observer.upstream_error_event is not None:
-                yield _json_sse_event(observer.upstream_error_event)
+            if upstream_detail is not None:
+                yield _json_sse_event(upstream_detail)
                 yield b"data: [DONE]\n\n"
             else:
                 yield _err_sse_event(eof_error.encode("utf-8"), wire_status, failure)
@@ -1647,6 +1835,8 @@ async def _stream_upstream(
             })
             yield b"data: [DONE]\n\n"
             return
+        for event in prelude:
+            yield event
         for event in pending_terminal_events:
             yield event
         if synthetic_terminal is not None:
@@ -1696,13 +1886,25 @@ async def _collect_stream(
     finish_reason: str | None = None
     usage: dict | None = None
     seen_done = False
+    channel = account.get("provider") or "workbuddy"
+    wire_model = body.get("model")
+    if not isinstance(wire_model, str) or not wire_model.strip():
+        wire_model = None
 
     try:
-        async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=auth_manager.request_timeout(300)) as c:
+        async with _model_slot(channel, account, wire_model), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=auth_manager.request_timeout(300)) as c:
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     raw = await r.aread()
                     detail = _safe_err(raw, r.status_code)
+                    if wire_model:
+                        model_limited, retry_after = _http_model_limit_policy(r, detail)
+                        if model_limited:
+                            detail = _remember_model_limit(channel, account, wire_model, detail, r)
+                            return (_UPSTREAM_MODEL_LIMIT, (r.status_code, detail))
+                        if retry_after:
+                            # Keep the account cooldown hint out of the client error envelope.
+                            return ("error", (r.status_code, detail), retry_after)
                     return ("error", (r.status_code, detail))
 
                 async for line in _response_lines(r):
@@ -1720,7 +1922,11 @@ async def _collect_stream(
                     if not isinstance(chunk, dict):
                         continue
                     if _wire_error(chunk):
-                        return ("error", (_wire_status(chunk), chunk))
+                        status, model_limited = _wire_error_policy(chunk)
+                        if wire_model and model_limited:
+                            detail = _remember_model_limit(channel, account, wire_model, chunk, r)
+                            return (_UPSTREAM_MODEL_LIMIT, (status, detail))
+                        return ("error", (status, chunk))
                     model = chunk.get("model") or model
                     if chunk.get("usage"):
                         usage = chunk["usage"]
@@ -1742,6 +1948,8 @@ async def _collect_stream(
                                 slot["name"] = fn["name"]
                             if fn.get("arguments"):
                                 slot["arguments"] += fn["arguments"]
+    except _ModelCoolingDown as exc:
+        return (_LOCAL_MODEL_COOLDOWN, (429, exc.detail))
     except httpx.HTTPError as e:
         return (
             "error",

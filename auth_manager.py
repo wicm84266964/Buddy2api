@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import contextvars
 import json
+import math
 import os
 import sys
 import threading
@@ -45,8 +46,10 @@ _token_locks_guard = threading.Lock()
 _route_lock = threading.Lock()
 _sticky_account_id: dict[str, int] = {}
 _failure_lock = threading.Lock()
-# aid -> (consecutive_failures, cooldown_until, last_failure_at) on a monotonic clock.
-_account_failures: dict[int, tuple[int, float, float]] = {}
+# Keyed by account ID, or by (channel, account ID, wire model) for an explicit
+# model throttle. The two entries are independent, including on success.
+_FailureKey = int | tuple[str, int, str]
+_account_failures: dict[_FailureKey, tuple[int, float, float]] = {}
 # Consecutive-failure counter decays so a stale streak cannot pin an account
 # that has been quiet for a long time to the maximum cooldown.
 _FAILURE_DECAY_SECONDS = 1800.0
@@ -101,7 +104,7 @@ def _now() -> float:
     return time.monotonic()
 
 
-def _failure_state(aid: int) -> tuple[int, float, float]:
+def _failure_state(aid: _FailureKey) -> tuple[int, float, float]:
     """Read a failure entry, tolerating the legacy 2-tuple shape."""
     raw = _account_failures.get(aid)
     if not raw:
@@ -125,21 +128,50 @@ def mark_account_failure(aid: int, status_code: int = 0, cooldown_hint: Optional
     a floor on the cooldown so a quota-exhausted account is not retried every
     30 seconds, and capped by ``_QUOTA_HINT_MAX_SECONDS``.
     """
+    base = 30 if status_code in {401, 403, 429} else 5
+    hint = min(float(cooldown_hint), _QUOTA_HINT_MAX_SECONDS) if cooldown_hint else 0
+    _mark_failure(aid, base, hint)
+    if status_code in {401, 403}:
+        db.update_account(aid, {"status": "expired"})
+
+
+def _mark_failure(key: _FailureKey, base: int, hint: float) -> None:
     now = _now()
     with _failure_lock:
-        count, _until, last = _failure_state(aid)
+        count, until, last = _failure_state(key)
         if count and now - last > _FAILURE_DECAY_SECONDS:
             count = 0
         count += 1
-        base = 30 if status_code in {401, 403, 429} else 5
-        cooldown = min(300, base * (2 ** min(count - 1, 6)))
-        if cooldown_hint and cooldown_hint > 0:
-            cooldown = max(cooldown, min(float(cooldown_hint), _QUOTA_HINT_MAX_SECONDS))
-        # A concurrent in-flight request may fail after a quota hint was saved.
-        # Its shorter fallback must not bring that account back prematurely.
-        _account_failures[aid] = (count, max(_until, now + cooldown), now)
-    if status_code in {401, 403}:
-        db.update_account(aid, {"status": "expired"})
+        cooldown = max(hint, min(300, base * (2 ** min(count - 1, 6))))
+        # A shorter retry floor must not undo one already recorded in flight.
+        _account_failures[key] = (count, max(until, now + cooldown), now)
+
+
+def mark_model_rate_limit(channel: str, aid: int, model: str, retry_after: float) -> None:
+    # Do not store a non-finite model deadline, even if a caller skips parsing.
+    floor = retry_after if math.isfinite(retry_after) else 0.0
+    _mark_failure((channel, aid, model), 30, floor)
+
+
+def model_cooldowns(channel: str, model: str) -> dict[int, float]:
+    now = _now()
+    blocked = {}
+    with _failure_lock:
+        for key in list(_account_failures):
+            if not isinstance(key, tuple):
+                continue
+            _, until, last = _failure_state(key)
+            if until > now:
+                if key[0] == channel and key[2] == model:
+                    blocked[key[1]] = until - now
+            elif now - last > _FAILURE_DECAY_SECONDS:
+                del _account_failures[key]
+    return blocked
+
+
+def model_cooldown_remaining(channel: str, aid: int, model: str) -> float:
+    with _failure_lock:
+        return max(0.0, _failure_state((channel, aid, model))[1] - _now())
 
 
 def account_is_cooling_down(aid: int) -> bool:

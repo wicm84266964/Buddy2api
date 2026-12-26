@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import auth_manager
-import database as db
 from providers.protocol import ChannelId, QuotaSnapshot
 from providers.traework import chat, quota, store
 from providers.traework.constants import CHANNEL_ID, DISPLAY_NAME, STATIC_MODELS
 from providers.traework.token import TraeWorkAuthError, is_token_expired, refresh_account
+
+
+logger = logging.getLogger(__name__)
+
+
+async def _try_renew_account(account: dict) -> dict | None:
+    try:
+        return await chat.renew_account(account)
+    except TraeWorkAuthError as exc:
+        # The picker returns None on failure; keep the sanitized wire diagnostic
+        # without exposing the internal status used for expiry and backoff.
+        logger.warning("TraeWork account %s renewal failed: %s", account["id"], exc)
+        return None
 
 
 class TraeWorkProvider:
@@ -42,26 +55,12 @@ class TraeWorkProvider:
         if auth_manager.pinned_for(self.id) is not None:
             # A pinned hop owns exactly one account: never drift to a sibling.
             return self.pick_account(exclude_ids)
-        exclude = exclude_ids or set()
-        account = self.pick_account(exclude)
-        if account:
-            if is_token_expired(account):
-                try:
-                    return await refresh_account(account)
-                except TraeWorkAuthError:
-                    pass
-            else:
+        for account in chat._unpinned_candidates(exclude_ids or set(), self.pick_account):
+            if account.get("status") != "expired" and not is_token_expired(account):
                 return account
-        expired = [
-            row
-            for row in db.list_accounts(provider=self.id)
-            if row.get("status") == "expired" and row.get("id") not in exclude
-        ]
-        for row in expired:
-            try:
-                return await refresh_account(row)
-            except TraeWorkAuthError:
-                continue
+            renewed = await _try_renew_account(account)
+            if renewed is not None:
+                return renewed
         return None
 
     async def has_usable_account(self) -> bool:

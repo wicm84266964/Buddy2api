@@ -201,3 +201,105 @@ def test_wire_budget(monkeypatch, mode, case):
         assert 'context_length_exceeded' in output
     if case == 'late' and mode == 'stream':
         assert output.count('partial') == 1
+
+
+@pytest.mark.parametrize("cross_channel", [False, True])
+@pytest.mark.parametrize("mode", ["stream", "buffer", "json"])
+@pytest.mark.parametrize("wire, fields, status, retry", [
+    (200, {"status": 400, "type": "server_error"}, 400, False),
+    (200, {"status_code": "422"}, 422, False),
+    (200, {"code": "400"}, 400, False),
+    (200, {"code": "invalid_parameter"}, 400, False),
+    (200, {"type": "invalid_request_error"}, 400, False),
+    (200, {"status": 502, "code": "invalid_parameter"}, 502, False),
+    ("partial", {"status": 400}, 400, False),
+    (400, {"type": "server_error"}, 400, False),
+    (502, {"code": "invalid_parameter"}, 502, False),
+    (429, {"code": "invalid_parameter", "status": 400}, 429, True),
+    (503, {"type": "invalid_request_error"}, 503, True),
+    (200, {"status": 400, "code": "429", "type": "invalid_request_error"}, 429, True),
+    (200, {"status_code": 503, "code": "invalid_parameter"}, 503, False),
+])
+def test_workbuddy_request_error_classification(monkeypatch, cross_channel, mode, wire, fields, status, retry):
+    accounts = [{"id": i, "provider": "workbuddy"} for i in (1, 2)]
+    attempts = []
+    detail = {"trace_id": "test", "error": {"message": "provider detail", "param": "messages", **fields}}
+    done = b"data: [DONE]\n\n"
+
+    def event(obj):
+        return b"data: " + json.dumps(obj).encode() + b"\n\n"
+
+    def delta(text, finish=None):
+        return {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish}]}
+
+    async def pick(exclude, provider):
+        pinned = auth_manager.pinned_for(provider)
+        return next((a for a in ([pinned] if pinned else accounts) if a["id"] not in exclude), None)
+
+    async def headers(account):
+        return {"aid": str(account["id"])}
+
+    async def delay(attempt):
+        pass
+
+    def upstream(req):
+        aid = int(req.headers["aid"])
+        attempts.append(aid)
+        if aid == 2:
+            return httpx.Response(200, content=event(delta("fallback", "length")) + done)
+        if wire in (200, "partial"):
+            prelude = event(delta("partial")) if wire == "partial" else b""
+            return httpx.Response(200, content=prelude + event(detail) + done)
+        return httpx.Response(wire, json=detail)
+
+    monkeypatch.setenv("CB_PRETRIM_CHANNELS", "workbuddy=0")
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "1" if cross_channel else "0")
+    monkeypatch.setattr(proxy, "TOOL_STALL_BUFFER_STREAM", mode == "buffer")
+    monkeypatch.setattr(proxy, "TOOL_STALL_RETRY", True)
+    monkeypatch.setattr(proxy, "_log_request", lambda *a, **kw: None)
+    monkeypatch.setattr(proxy, "_retry_delay", delay)
+    monkeypatch.setattr(auth_manager, "pick_account_with_fallback", pick)
+    monkeypatch.setattr(auth_manager, "get_valid_headers", headers)
+    monkeypatch.setattr(auth_manager, "backend_url", lambda account: "https://workbuddy.test")
+    monkeypatch.setattr(auth_manager, "request_timeout", lambda default: default)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(upstream), **kw))
+
+    payload = {"model": "auto", "stream": mode != "json", "messages": [{"role": "user", "content": "latest"}]}
+    if mode == "buffer":
+        payload["messages"] += [
+            {"role": "assistant", "tool_calls": [{"id": "x", "type": "function",
+                                                 "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "x", "content": "answer"},
+        ]
+        payload["tools"] = [{"type": "function", "function": {"name": "f"}}]
+
+    async def run():
+        kind, result = await router._walk_account_queue("auto", payload, {}, [("workbuddy", a) for a in accounts])
+        if mode == "json":
+            if retry:
+                assert kind == "json" and result["choices"][0]["message"]["content"] == "fallback"
+            else:
+                assert kind == "error" and result[0] == status
+                assert result[1]["trace_id"] == detail["trace_id"]
+                assert all(result[1]["error"][key] == value for key, value in detail["error"].items())
+            return
+        assert kind == "stream"
+        chunks = [chunk async for chunk in result]
+        assert chunks[-1] == done
+        if retry:
+            assert b"fallback" in b"".join(chunks)
+            assert b"provider detail" not in b"".join(chunks)
+            return
+        assert len(chunks) == (3 if wire == "partial" and mode == "stream" else 2)
+        if len(chunks) == 3:
+            assert json.loads(chunks[0][6:])["choices"][0]["delta"]["content"] == "partial"
+        actual = json.loads(chunks[-2][6:])
+        assert actual["trace_id"] == detail["trace_id"]
+        assert actual["error"]["status"] == status
+        assert all(actual["error"][key] == value for key, value in detail["error"].items())
+
+    asyncio.run(run())
+    assert attempts == ([1, 2] if retry else [1])
+    assert auth_manager.account_is_cooling_down(1) == retry
+    assert not auth_manager.account_is_cooling_down(2)

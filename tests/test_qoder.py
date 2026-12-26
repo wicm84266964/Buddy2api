@@ -392,7 +392,19 @@ _REQUEST_CODES = (
     ("http", 422, None, "server_error", False),
     ("http_plain", 422, None, None, False),
     ("http_broken", 422, None, None, False),
-    ("http_quota", 400, "112", None, False),
+    ("http_quota", 400, "112", None, True),
+    ("sse_quota", 402, "112", None, True),
+    ("http", 401, None, "server_error", True),
+    ("http", 402, None, "server_error", True),
+    ("http", 403, None, "server_error", True),
+    ("http", 413, None, "server_error", False),
+    ("http", 429, None, "server_error", True),
+    ("http", 503, None, "server_error", True),
+    ("http", 503, None, "invalid_request_error", True),
+    ("http", 503, "invalid_parameter", "server_error", False),
+    ("envelope", 503, "invalid_request_error", "server_error", False),
+    ("http", 503, "112", "server_error", True),
+    ("envelope", 503, "112", "server_error", True),
     ("http", 500, "image_parse_error", "server_error", False),
     ("http", 400, "invalid_image", "invalid_request_error", False),
     ("http", 500, "server_error", "server_error", True),
@@ -447,7 +459,9 @@ def test_chat_preserves_bounded_upstream_errors(monkeypatch, stream, wire, statu
             return httpx.Response(status, text=token + "x" * (300 * 1024))
         if wire == "http_plain":
             return httpx.Response(status, text="request rejected")
-        if wire == "sse_flat":
+        if wire == "sse_quota":
+            event = {"code": "112", "message": message}
+        elif wire == "sse_flat":
             event = {"body": json.dumps(error["error"]), "statusCodeValue": 200}
         elif wire == "envelope":
             event = {"statusCodeValue": status, "body": json.dumps(error), "headers": {"Authorization": token}}
@@ -498,12 +512,175 @@ def test_chat_preserves_bounded_upstream_errors(monkeypatch, stream, wire, statu
     rendered = repr((detail, logs))
     for secret in (token, refresh_token, other_token, "private body"):
         assert secret not in rendered
-    assert router._responses_error_is_retryable(status, detail) is retryable
+    assert router._responses_error_is_retryable(status, detail, channel="qoder") is retryable
     assert picks == ([set(), {1}] if retryable and not (stream and wire == "late_sse") else [set()])
     assert failures == ([(1, status), (2, status)] if retryable and wire in {
-        "http", "large_fields", "oversized_http",
+        "http", "http_quota", "sse_quota", "large_fields", "oversized_http",
     } else [])
-    assert quota_reads == ([("qoder", 1)] if wire == "http_quota" else [])
+    assert quota_reads == ([("qoder", 1), ("qoder", 2)] if wire in {"http_quota", "sse_quota"} else [])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("wire,upstream_status,error_type,status,expected_code,is_quota", [
+    ("http", 402, "invalid_image", 400, "invalid_image", False),
+    ("sse", None, "invalid_image", 400, "invalid_image", False),
+    ("sse", 402, "invalid_image", 400, "invalid_image", False),
+    ("sse", 400, "invalid_image", 400, "invalid_image", False),
+    ("http", 400, "invalid_image", 400, "invalid_image", False),
+    ("http", 402, "invalid_request_error", 402, "112", True),
+    ("sse", None, "invalid_request_error", 402, "112", True),
+    ("sse", 402, "invalid_request_error", 402, "112", True),
+    ("sse", 400, "invalid_request_error", 400, "112", True),
+    ("http", 400, "invalid_request_error", 400, "112", True),
+    ("http", 400, "server_error", 400, "112", True),
+    ("sse", 400, "server_error", 400, "112", True),
+    ("http", 503, "server_error", 503, "112", False),
+    ("sse", 503, "server_error", 503, "112", False),
+])
+def test_quota_code_yields_to_specific_request_error(
+    monkeypatch, stream, wire, upstream_status, error_type, status, expected_code, is_quota,
+):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import httpx
+    from providers.qoder import chat
+
+    picks, failures, quota_reads, quota_writes = [], [], [], []
+
+    async def pick(channel, tried):
+        picks.append(set(tried))
+        return {"id": len(tried) + 1, "access_token": "synthetic-token"}
+
+    async def fetch_quota(account):
+        quota_reads.append(account["id"])
+        return SimpleNamespace(ok=True, unsupported=False, unit="credit", remaining=0)
+
+    def store_quota(account, **reading):
+        quota_writes.append((account["id"], reading))
+
+    @asynccontextmanager
+    async def slot(account):
+        yield
+
+    def respond(request):
+        error = {"error": {"code": "112", "type": error_type, "message": "Simulated rejection"}}
+        if wire == "http":
+            return httpx.Response(upstream_status, json=error)
+        event = error if upstream_status is None else {"statusCodeValue": upstream_status, "body": error}
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\n")
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_signed_request", lambda *args: ("https://upstream.test/chat", {}, b"{}"))
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 2)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failures.append(args))
+    monkeypatch.setattr(chat.qoder_quota, "fetch_quota", fetch_quota)
+    monkeypatch.setattr(chat.resource_sync, "store_quota_reading", store_quota)
+    monkeypatch.setattr(chat.db, "record_request", lambda record: None)
+
+    async def run():
+        kind, result = await chat.chat_completions("qoder", {"model": "auto", "stream": stream}, None)
+        if stream:
+            assert kind == "stream"
+            peeked, detail, _, rest = await router._peek_stream(result)
+            await rest.aclose()
+            assert peeked
+            return detail["error"]["status"], detail
+        assert kind == "error"
+        return result
+
+    actual_status, detail = asyncio.run(run())
+    assert (quota_reads, quota_writes) == (
+        ([1, 2], [(i, {"remaining": 0, "source": "qoder-upstream-quota"}) for i in (1, 2)])
+        if is_quota else ([], [])
+    )
+    retryable = is_quota or status == 503
+    assert picks == ([set(), {1}] if retryable else [set()])
+    failure_status = 402 if wire == "sse" and is_quota else status
+    expected_failures = [(1, failure_status), (2, failure_status)] if retryable and (wire == "http" or is_quota) else []
+    assert failures == expected_failures
+    assert actual_status == status
+    assert detail == {"error": {"status": status, "code": expected_code, "type": error_type,
+                                "message": "Simulated rejection"}}
+    assert router._responses_error_is_retryable(actual_status, detail, channel="qoder") is retryable
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status,code,error_type,rotate", [
+    (400, None, None, True),
+    (400, "new_quota_code", "server_error", True),
+    (400, "112", None, True),
+    (400, "112", "invalid_image", False),
+    (400, "invalid_image", "server_error", False),
+    (400, "new_quota_code", "invalid_request_error", False),
+    (422, None, None, False),
+])
+def test_http_pricing_marker_rotation_is_safe(monkeypatch, stream, status, code, error_type, rotate):
+    import httpx
+    from contextlib import asynccontextmanager
+    from providers.qoder import chat
+
+    picks, failures, quota_reads, logs = [], [], [], []
+    url = "https://private.example/pricing?token=synthetic-secret"
+
+    async def pick(channel, tried):
+        picks.append(set(tried))
+        return {"id": len(tried) + 1, "access_token": "synthetic-secret"}
+
+    async def note_quota(channel, account):
+        quota_reads.append(account["id"])
+
+    @asynccontextmanager
+    async def slot(account):
+        yield
+
+    original_client = httpx.AsyncClient
+    def respond(request):
+        return httpx.Response(status, json={"code": code, "type": error_type,
+                                            "message": json.dumps({"pricingUrl": url})})
+
+    monkeypatch.setattr(chat.httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat, "_signed_request", lambda *args: ("https://upstream.test/chat", {}, b"{}"))
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 2)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failures.append(args))
+    monkeypatch.setattr(chat, "mark_quota_exhausted", note_quota)
+    monkeypatch.setattr(chat.db, "record_request", logs.append)
+
+    async def run():
+        kind, result = await chat.chat_completions("qoder", {"model": "auto", "stream": stream}, None)
+        if kind == "stream":
+            _, detail, _, rest = await router._peek_stream(result)
+            await rest.aclose()
+            return detail
+        return result[1]
+
+    detail = asyncio.run(run())
+    assert detail["error"]["status"] == status
+    assert detail["error"].get("code") == ("112" if rotate else error_type if code == "112" else code)
+    assert router._responses_error_is_retryable(status, detail, channel="qoder") is rotate
+    assert picks == ([set(), {1}] if rotate else [set()])
+    assert failures == ([(1, status), (2, status)] if rotate else [])
+    assert quota_reads == ([1, 2] if rotate else [])
+    assert url not in repr((detail, logs)) and "synthetic-secret" not in repr((detail, logs))
+
+
+@pytest.mark.parametrize("account", [{}, {"id": 0}, {"id": True}, {"id": "bad"}])
+def test_quota_refusal_without_valid_account_id_skips_fetch(monkeypatch, account):
+    from providers.qoder import chat
+
+    calls = []
+
+    async def fetch(row):
+        calls.append(row)
+
+    monkeypatch.setattr(chat.qoder_quota, "fetch_quota", fetch)
+    asyncio.run(chat.mark_quota_exhausted("qoder", account))
+    assert calls == []
 
 
 @pytest.mark.parametrize("stage", ["refresh", "sign", "transport"])

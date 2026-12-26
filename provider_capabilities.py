@@ -16,16 +16,11 @@ def supports_images(channel: str, resolved_model: str) -> bool:
             for model_id, upstream, _reasoning, vision in model_rows(channel)
         )
     if channel == "qwenwork":
-        # The Qwen adapter translates aliases before dispatch; retain the
-        # upstream VL set here so callers can pass either form safely.
+        # v2.2.27 passed structured message content through for every
+        # QwenWork model, so keep image parts for all live supplier models;
+        # only the retired qwork-lite tier remains non-vision.
         from providers.qwenwork.chat import translate_model
 
-        translated = translate_model(model)
-        return translated in {
-            "qwork-auto",
-            "qwork-advanced",
-            "qwork-ultimate",
-            "qwen3.8-max-preview",
-        }
+        return translate_model(model) != "qwork-lite"
     # TraeWork and unknown channels are deliberately conservative.
     return False
