@@ -1571,6 +1571,129 @@ def test_trae_refresh_failure_keeps_wire_status_without_token_writeback(
     assert not auth_path.with_name("storage.json.buddy2api.bak").exists()
 
 
+@pytest.fixture
+def trae_fallback_account(isolated_db, monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from providers.traework import chat
+
+    private_pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode("ascii")
+    monkeypatch.setenv("CB_TRAEWORK_AUTH_DIR", str(tmp_path))
+    monkeypatch.setattr(chat.auth_manager, "_now", lambda: 100.0)
+    auth_path = _storage_file(tmp_path, {"token": "old-access", "refreshToken": "old-refresh", "userId": "tw"})
+
+    def add(status):
+        account_id = db.add_account({
+            "name": "tw", "uid": "tw", "provider": "traework", "status": status,
+            "access_token": "old-access", "refresh_token": "old-refresh", "expires_at": 1,
+            "extra": {"host": "https://mock.invalid", "auth_path": str(auth_path), "private_key_pem": private_pem},
+        })
+        return db.get_account(account_id), auth_path
+
+    return add
+
+
+@pytest.mark.parametrize("initial_status", ["active", "expired"])
+@pytest.mark.parametrize("status,body,category,cooldown", [
+    pytest.param(400, _exchange_payload("invalid_token"), "auth", 30, id="confirmed-auth-400"),
+    pytest.param(403, _SECRET_MESSAGE, "forbidden", 30, id="bare-403"),
+    pytest.param(429, _exchange_payload("invalid_token"), "rate_limit", 30, id="rate-limit"),
+    pytest.param(503, _exchange_payload("invalid_token"), "upstream", 5, id="upstream-error"),
+    pytest.param(400, _exchange_payload("InvalidParameter", nested="refresh token and client not match"),
+                 "refresh_token_client_mismatch", 5, id="client-mismatch"),
+])
+def test_trae_provider_fallback_classifies_refresh_failure(
+    traework_enabled, trae_fallback_account, mock_trae_http, caplog, initial_status, status, body, category, cooldown,
+):
+    from providers.traework import chat, token
+
+    account, auth_path = trae_fallback_account(initial_status)
+    account_id = account["id"]
+    before = auth_path.read_bytes()
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert request.method == "POST" and request.url.host == "mock.invalid"
+        assert request.url.path == token.EXCHANGE_PATH
+        assert request.headers["x-cloudide-token"] == "old-access"
+        assert json.loads(request.content)["RefreshToken"] == "old-refresh"
+        return httpx.Response(status, **({"json": body} if isinstance(body, dict) else {"text": body}))
+
+    mock_trae_http(respond)
+    provider = providers.get_provider("traework")
+    excluded = {account_id + 1}
+    assert asyncio.run(provider.pick_account_with_fallback(excluded)) is None
+    assert asyncio.run(provider.pick_account_with_fallback(excluded)) is None
+    assert excluded == {account_id + 1}
+    assert calls == [token.EXCHANGE_PATH]
+    assert chat.auth_manager._failure_state(account_id) == (1, 100.0 + cooldown, 100.0)
+    saved = db.get_account(account_id)
+    assert saved["status"] == ("expired" if category == "auth" else initial_status)
+    for field in ("access_token", "refresh_token", "expires_at", "refresh_expires_at", "extra", "total_requests"):
+        assert saved[field] == account[field]
+    assert auth_path.read_bytes() == before
+    assert not auth_path.with_name("storage.json.buddy2api.bak").exists()
+    diagnostic = f"ExchangeToken failed: HTTP {status} ({category})"
+    if category == "auth":
+        diagnostic += "；请打开 TraeWork 重新登录后再导入"
+    assert diagnostic in caplog.text and _SECRET_MESSAGE not in caplog.text
+
+
+def test_trae_router_empty_queue_fallback_obeys_cooldown(
+    traework_enabled, trae_fallback_account, monkeypatch, mock_trae_http,
+):
+    from providers.traework import chat, token
+
+    account, _ = trae_fallback_account("expired")
+    calls = []
+
+    def respond(request):
+        assert request.method == "POST" and request.url.host == "mock.invalid"
+        assert request.url.path == token.EXCHANGE_PATH
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(429, json=_exchange_payload("invalid_token"))
+        return httpx.Response(200, json={"Result": {
+            "Token": "new-access", "RefreshToken": "new-refresh", "TokenExpireAt": "2099-01-01T00:00:00Z",
+        }})
+
+    mock_trae_http(respond)
+    name, key = "traework/qwen-3.7-plus", {"default_channel": "traework"}
+    assert router.account_queue(name, key) == []
+    assert asyncio.run(router._request_queue(name, key)) == []
+    assert calls == [token.EXCHANGE_PATH]  # The real router tried the registered provider.
+    assert asyncio.run(router._request_queue(name, key)) == []
+    assert calls == [token.EXCHANGE_PATH]  # A cooling expired row must not be exchanged again.
+    monkeypatch.setattr(chat.auth_manager, "_now", lambda: 131.0)
+    [(channel, fresh)] = asyncio.run(router._request_queue(name, key))
+    assert channel == "traework" and fresh["id"] == account["id"] and fresh["status"] == "active"
+    assert fresh["access_token"] == "new-access"
+    assert calls == [token.EXCHANGE_PATH, token.EXCHANGE_PATH]
+
+
+def test_trae_provider_fallback_keeps_pin_and_exclusions(
+    traework_enabled, trae_fallback_account, mock_trae_http,
+):
+    from providers.traework import chat
+
+    def unexpected_request(request):
+        pytest.fail(f"Pinned fallback must not renew or try a sibling: {request.url.path}")
+
+    mock_trae_http(unexpected_request)
+    pinned, _ = trae_fallback_account("expired")
+    db.add_account({"name": "sibling", "uid": "sibling", "provider": "traework", "status": "expired"})
+    provider = providers.get_provider("traework")
+    with chat.auth_manager.pinned_account(pinned):
+        assert asyncio.run(provider.pick_account_with_fallback())["id"] == pinned["id"]
+        assert asyncio.run(provider.pick_account_with_fallback({pinned["id"]})) is None
+        chat.auth_manager.mark_account_failure(pinned["id"], 429)
+        assert asyncio.run(provider.pick_account_with_fallback()) is None
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
 @pytest.mark.parametrize("status,expected_status", [(403, "active"), (401, "expired")])
 def test_trae_http_rejection_after_successful_refresh(

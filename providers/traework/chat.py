@@ -336,7 +336,8 @@ def _refresh_unavailable(exc: TraeWorkAuthError) -> TraeWorkAuthError:
     )
 
 
-async def _renew_account(account: dict) -> dict:
+async def renew_account(account: dict) -> dict:
+    """Renew credentials and apply classified failures to routing state."""
     try:
         return await refresh_account(account)
     except TraeWorkAuthError as exc:
@@ -356,7 +357,7 @@ async def _pick(tried: set[int]) -> dict | None:
         if account.get("status") != "expired" and not is_token_expired(account):
             return account
         try:
-            return await _renew_account(account)
+            return await renew_account(account)
         except TraeWorkAuthError as exc:
             raise _refresh_unavailable(exc) from exc
 
@@ -374,7 +375,7 @@ async def _pick(tried: set[int]) -> dict | None:
             return account
         excluded.add(account_id)
         try:
-            return await _renew_account(account)
+            return await renew_account(account)
         except TraeWorkAuthError as exc:
             refresh_error = exc
 
@@ -387,7 +388,7 @@ async def _pick(tried: set[int]) -> dict | None:
         if auth_manager.account_is_cooling_down(int(row["id"])):
             continue
         try:
-            return await _renew_account(row)
+            return await renew_account(row)
         except TraeWorkAuthError as exc:
             refresh_error = exc
 
@@ -731,7 +732,7 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
                     # Keep the returned record locally.  This is important for
                     # mocked pickers and avoids expiring a record whose refresh
                     # just succeeded before its retry is attempted.
-                    retry_account = await _renew_account(account)
+                    retry_account = await renew_account(account)
                     tried.discard(account_id)
                     refresh_succeeded = True
                 except TraeWorkAuthError as refresh_exc:
