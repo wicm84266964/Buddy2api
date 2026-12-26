@@ -529,17 +529,20 @@ def _is_empty_envelope(item: dict) -> bool:
     )
 
 
-def _is_usage_only(item: dict) -> bool:
-    """Accept a bare usage trailer, not an arbitrary object containing usage."""
-    usage = item.get("usage")
-    if (not isinstance(usage, dict) or not item.keys() <= _CHUNK_KEYS
-            or item.get("choices", []) != []
-            or item.get("object", "chat.completion.chunk") not in _COMPLETION_OBJECTS):
+def _has_valid_usage(usage) -> bool:
+    if not isinstance(usage, dict):
         return False
     counts = [usage[key] for key in _TOKEN_COUNT_KEYS if key in usage]
     return all(type(value) is int and value >= 0 for value in counts) and (
         bool(counts) or credit_amount(usage) is not None
     )
+
+
+def _is_usage_only(item: dict) -> bool:
+    """Accept a bare usage trailer, not an arbitrary object containing usage."""
+    return (item.keys() <= _CHUNK_KEYS and item.get("choices", []) == []
+            and item.get("object", "chat.completion.chunk") in _COMPLETION_OBJECTS
+            and _has_valid_usage(item.get("usage")))
 
 
 def _completion_choice(item: dict) -> dict | None:
@@ -867,6 +870,9 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
         secrets = (str(account.get("access_token") or ""), str(account.get("refresh_token") or ""))
         usage: dict = {}
         usage_trailers: list[bytes] = []
+        trailer_usage: dict = {}
+        forwarded_usage: dict = {}
+        deferred_usage_keys: set[str] = set()
         finish = "stop"
         try:
             url, headers, packed = _packed_request(account, raw, upstream_model)
@@ -874,17 +880,22 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
                 async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=None) as client:
                     async with client.stream("POST", url, headers=headers, content=packed) as response:
                         async for item, inner, choice, has_output in _read_sse(response, secrets, streaming=True):
-                            if isinstance(item.get("usage"), dict):
-                                usage.update(item["usage"])
+                            frame_usage = item.get("usage")
+                            frame_usage = frame_usage if isinstance(frame_usage, dict) else {}
+                            usage.update(frame_usage)
                             if choice is None:
                                 # Do not expose trailers from an attempt that may still fail.
                                 usage_trailers.append(f"data: {inner}\n\n".encode("utf-8"))
+                                trailer_usage.update(frame_usage)
                                 continue
                             inner_finish = choice.get("finish_reason")
                             finish = inner_finish or finish
                             if has_output or (inner_finish and output_started):
                                 output_started = True
+                                forwarded_usage.update(frame_usage)
                                 yield f"data: {inner}\n\n".encode("utf-8")
+                            elif _has_valid_usage(frame_usage):
+                                deferred_usage_keys.update(frame_usage)
             except _SSEFailure as exc:
                 failure = exc.failure
             if failure is not None:
@@ -902,6 +913,13 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
             _log(api_key_info, account, model_name, True, *token_counts(usage), finish, 200, "", t0, usage=usage)
             for trailer in usage_trailers:
                 yield trailer
+            # Supplement only usage omitted with non-output chunks. Keep the
+            # final per-key values, without repeating what the client has seen.
+            forwarded_usage.update(trailer_usage)
+            missing = {key: value for key, value in usage.items()
+                       if key in deferred_usage_keys and forwarded_usage.get(key) != value}
+            if _has_valid_usage(missing):
+                yield f"data: {json.dumps({'choices': [], 'usage': missing})}\n\n".encode("utf-8")
             if output_started:
                 yield b"data: [DONE]\n\n"
             return

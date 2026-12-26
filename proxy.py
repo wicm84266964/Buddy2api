@@ -199,7 +199,7 @@ def _workbuddy_error_rule(status: int, detail, body: dict | None):
 
 
 def _apply_account_rule(account_id: int, status: int, detail, body: dict | None = None,
-                        *, model_limited: bool = False):
+                        *, model_limited: bool = False, retry_after: float = 0.0):
     """Apply a request or account decision before falling back to HTTP status."""
     if model_limited:
         # The transport already recorded Retry-After. Never infer model scope
@@ -212,11 +212,9 @@ def _apply_account_rule(account_id: int, status: int, detail, body: dict | None 
     if action == "expire":
         auth_manager.mark_account_failure(account_id, 401)
     elif action == "rotate":
-        # A quota envelope (6004) tells us when the window rolls over; feeding
-        # that in stops the gateway from re-trying a drained account every 30s.
-        auth_manager.mark_account_failure(
-            account_id, 429, cooldown_hint=workbuddy_outbound.quota_reset_seconds(detail)
-        )
+        # A quota reset or Retry-After may delay rotation back to this account.
+        reset = workbuddy_outbound.quota_reset_seconds(detail) or 0.0
+        auth_manager.mark_account_failure(account_id, 429, cooldown_hint=max(reset, retry_after) or None)
     elif action == "retry":
         auth_manager.mark_account_failure(account_id, client_status)
     return action, client_status, client_detail, failure
@@ -658,12 +656,24 @@ def _wire_status(obj, statuses: tuple[int, ...] | None = None) -> int:
     return _classify_error(status, obj, channel="workbuddy")[0]
 
 
+def _statuses_allow_model_limit(obj, statuses: tuple[int, ...]) -> bool:
+    return all(value == 429 for value in statuses) if statuses else not _has_wire_status_field(obj)
+
+
 def _wire_error_policy(obj) -> tuple[int, bool]:
     """Return the response status and whether the raw SSE permits model-only backoff."""
     statuses = _wire_http_statuses(obj)
     status = _wire_status(obj, statuses)
-    unambiguous = all(value == 429 for value in statuses) if statuses else not _has_wire_status_field(obj)
-    return status, unambiguous and workbuddy_outbound.is_model_rate_limit(status, obj)
+    return status, _statuses_allow_model_limit(obj, statuses) and workbuddy_outbound.is_model_rate_limit(status, obj)
+
+
+def _http_model_limit_policy(response: httpx.Response, detail: dict) -> tuple[bool, float]:
+    """Return model scope or a Retry-After floor for the conflicting HTTP reply."""
+    if not workbuddy_outbound.is_model_rate_limit(response.status_code, detail):
+        return False, 0.0
+    if _statuses_allow_model_limit(detail, _wire_http_statuses(detail)):
+        return True, 0.0
+    return False, workbuddy_outbound.retry_after_seconds(response.headers.get("Retry-After"))
 
 
 def _is_tencent_rotation(detail) -> bool:
@@ -1270,9 +1280,10 @@ async def _json_chat_with_stall_retry(
         local_model_cooldown = result[0] is _LOCAL_MODEL_COOLDOWN
         model_limited = result[0] is _UPSTREAM_MODEL_LIMIT
         err_status, detail = result[1]
+        retry_after = result[2] if len(result) > 2 else 0.0
         result = last_error = ("error", (err_status, detail))
         ruled = None if local_model_cooldown else _apply_account_rule(
-            account["id"], err_status, detail, body, model_limited=model_limited,
+            account["id"], err_status, detail, body, model_limited=model_limited, retry_after=retry_after,
         )
         if ruled is not None:
             action, client_status, client_detail, failure = ruled
@@ -1577,13 +1588,14 @@ async def _stream_upstream(
                         raw_error = await response.aread()
                         failure, http_msg = _classify_http_status(response.status_code, raw_error)
                         parsed = _safe_err(raw_error, response.status_code)
-                        model_limited = bool(body["model"]) and workbuddy_outbound.is_model_rate_limit(
-                            response.status_code, parsed,
+                        model_limited, retry_after = (
+                            _http_model_limit_policy(response, parsed) if body["model"] else (False, 0.0)
                         )
                         if model_limited:
                             parsed = _remember_model_limit(provider, account, body["model"], parsed, response)
                         ruled = _apply_account_rule(
-                            account["id"], response.status_code, parsed, body, model_limited=model_limited,
+                            account["id"], response.status_code, parsed, body,
+                            model_limited=model_limited, retry_after=retry_after,
                         )
                         if ruled is not None:
                             action, client_status, client_detail, ruled_failure = ruled
@@ -1885,9 +1897,14 @@ async def _collect_stream(
                 if r.status_code != 200:
                     raw = await r.aread()
                     detail = _safe_err(raw, r.status_code)
-                    if wire_model and workbuddy_outbound.is_model_rate_limit(r.status_code, detail):
-                        detail = _remember_model_limit(channel, account, wire_model, detail, r)
-                        return (_UPSTREAM_MODEL_LIMIT, (r.status_code, detail))
+                    if wire_model:
+                        model_limited, retry_after = _http_model_limit_policy(r, detail)
+                        if model_limited:
+                            detail = _remember_model_limit(channel, account, wire_model, detail, r)
+                            return (_UPSTREAM_MODEL_LIMIT, (r.status_code, detail))
+                        if retry_after:
+                            # Keep the account cooldown hint out of the client error envelope.
+                            return ("error", (r.status_code, detail), retry_after)
                     return ("error", (r.status_code, detail))
 
                 async for line in _response_lines(r):

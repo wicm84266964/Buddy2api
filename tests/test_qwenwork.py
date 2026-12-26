@@ -690,6 +690,8 @@ def _qwenwork_envelope(body: str | dict | list | None, *, status: int = 200) -> 
     "empty-envelope-with-usage-no-terminal", "empty-envelope-with-usage-429", "unexpected-finish-429",
     "tool-delta-and-finish-with-usage",
     "outer-usage-on-chunk", "inner-usage-overrides-outer",
+    "empty-delta-usage", "empty-delta-usage-merge", "empty-delta-usage-before-forwarded",
+    "retry-after-empty-delta-usage", "error-after-empty-delta-usage",
     "message-only-content", "message-only-tool-call", "message-only-reasoning",
     "content-after-wrapped-done", "content-after-literal-done", "late-chunk-after-output",
 ])
@@ -720,8 +722,36 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
     expected_accounts = [1]
     prior_chunks = [content, finish]
     has_prior_usage = True
+    expected_frames = None
+    deferred_usage = usage
     attempts = [head + [bare, done, metrics]]
-    if case == "empty-envelope-with-usage":
+    empty_delta = {**finish, "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
+    if case == "empty-delta-usage":
+        attempts = [[head[0], json.dumps({**empty_delta, "usage": usage}), "[DONE]"]]
+        expected_frames = [content]
+    elif case == "empty-delta-usage-merge":
+        content = {**content, "usage": {"prompt_tokens": 32, "credit": 99}}
+        empty1 = {**empty_delta, "usage": {"prompt_tokens": 32, "credit": 99}}
+        deferred_usage = {"completion_tokens": 17, "total_tokens": 49, "credit": 1.5}
+        empty2 = {**empty_delta, "usage": deferred_usage}
+        attempts = [[json.dumps(content), json.dumps(empty1), _qwenwork_envelope(empty2), done, metrics]]
+        expected_frames = [content]
+    elif case == "empty-delta-usage-before-forwarded":
+        empty = {**empty_delta, "usage": stale_usage}
+        finish = {**finish, "usage": usage}
+        attempts = [[head[0], json.dumps(empty), json.dumps(finish), done]]
+        expected_frames = [content, finish]
+        deferred_usage = None
+    elif case == "retry-after-empty-delta-usage":
+        attempts = [[json.dumps({**empty_delta, "usage": stale_usage}), rate_limit],
+                    [head[0], json.dumps({**empty_delta, "usage": usage}), done]]
+        expected_accounts = [1, 2]
+        expected_frames = [content]
+    elif case == "error-after-empty-delta-usage":
+        attempts = [[head[0], json.dumps({**empty_delta, "usage": usage}), done, rate_limit]]
+        prior_chunks = [content]
+        expected_error = 429
+    elif case == "empty-envelope-with-usage":
         attempts = [[head[0], json.dumps(empty_with_usage), head[1], done, metrics]]
     elif case == "tool-delta-and-finish-with-usage":
         call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
@@ -888,16 +918,26 @@ def test_qwenwork_sse_trailers(monkeypatch, stream, case):
         if stream:
             assert output[-1] == "[DONE]"
             frames = [json.loads(frame) for frame in output[:-1]]
-            assert frames[:2] == [content, finish]
-            if no_usage or tool_call or case in {"outer-usage-on-chunk", "inner-usage-overrides-outer"}:
-                assert len(frames) == 2
-            else:
-                assert len(frames) == 3
-                assert frames[2]["usage"] == usage
-                if case == "wrapped-empty-choices":
-                    assert frames[2]["choices"] == []
+            if expected_frames is not None:
+                assert frames[:len(expected_frames)] == expected_frames
+                deferred = frames[len(expected_frames):]
+                if deferred_usage is None:
+                    assert deferred == []
                 else:
-                    assert "choices" not in frames[2]
+                    assert len(deferred) == 1
+                    assert deferred[0].get("choices", []) == []
+                    assert deferred[0]["usage"] == deferred_usage
+            else:
+                assert frames[:2] == [content, finish]
+                if no_usage or tool_call or case in {"outer-usage-on-chunk", "inner-usage-overrides-outer"}:
+                    assert len(frames) == 2
+                else:
+                    assert len(frames) == 3
+                    assert frames[2]["usage"] == usage
+                    if case == "wrapped-empty-choices":
+                        assert frames[2]["choices"] == []
+                    else:
+                        assert "choices" not in frames[2]
         else:
             choice = output["choices"][0]
             assert choice["message"]["content"] == ("" if tool_call else "Hi!")

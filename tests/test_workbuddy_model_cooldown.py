@@ -172,6 +172,38 @@ def test_ambiguous_or_account_429_keeps_account_cooldown(upstream, monkeypatch, 
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("body_status", [503, 429], ids=["conflict", "agree"])
+def test_http_status_signals_preserve_cooldown_scope(upstream, monkeypatch, stream, body_status):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    chat, _, calls, _, now, _, config = upstream
+    reply = {"status": body_status, **LIMIT}
+    config.update(reply=reply, retry_after="90")
+
+    async def scenario():
+        status, detail = await chat(HY, stream=stream)
+        assert status == 429
+        assert {key: detail[key] for key in reply} == reply
+        model_cooldowns = auth_manager.model_cooldowns("workbuddy", HY)
+        account_cooling = auth_manager.account_is_cooling_down(1)
+        other_status, _ = await chat(DS, stream=stream)
+        if body_status == 503:
+            assert (model_cooldowns, account_cooling, other_status) == ({}, True, 503)
+            config["limited"] = False
+            now[0] += 89
+            assert (await chat(HY, stream=stream))[0] == 503
+            assert (await chat(DS, stream=stream))[0] == 503
+            assert calls == [(1, HY)]
+            now[0] += 1
+            assert (await chat(HY, stream=stream))[0] == 200
+            assert calls == [(1, HY), (1, HY)]
+        else:
+            assert (model_cooldowns, account_cooling, other_status) == ({1: 90.0}, False, 200)
+            assert calls == [(1, HY), (1, DS)]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("wire", ["http", "sse"])
 def test_upstream_model_cooldown_code_keeps_account_backoff(upstream, monkeypatch, wire):
     monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
