@@ -1716,11 +1716,12 @@ async def _stream_upstream(
                 auth_manager.mark_account_failure(account["id"], wire_status)
             else:
                 _, wire_status, upstream_detail, failure = ruled
-            if upstream_detail is not None and not (
-                wire_status == 502 and _is_tencent_rotation(upstream_detail)
+            if upstream_detail is not None and (
+                (ruled is not None and ruled[0] == "stop")
+                or (wire_status != 502 and _wire_http_status(upstream_detail) is None)
             ):
-                # Preserve the original SSE frame for ambiguous Tencent
-                # rotation errors; 502 is their internal/JSON fallback status.
+                # Report remapped request errors and inferred statuses; otherwise
+                # keep the original envelope, even if it has no nested error.
                 upstream_detail = _with_sse_status(upstream_detail, wire_status)
             last_error = eof_error.encode("utf-8")
             last_error_event = upstream_detail

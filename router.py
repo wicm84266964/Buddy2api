@@ -645,7 +645,7 @@ def _has_stream_output(frame: dict) -> bool:
     return False
 
 
-async def _peek_stream(stream) -> tuple[bool, dict | None, list, object]:
+async def _peek_stream(stream, *, channel=None) -> tuple[bool, dict | None, list, object]:
     """Look through a bounded prelude, committing to this hop at the first output."""
     ait = stream.__aiter__()
     buffered = []
@@ -713,6 +713,13 @@ async def _peek_stream(stream) -> tuple[bool, dict | None, list, object]:
             elif frame.get("type") == "error" or event_name == b"error":
                 # Normalize explicitly named error events for the Responses bridge.
                 detail = {"error": frame}
+            elif channel in {"workbuddy", "workbuddy-i"}:
+                from proxy import _wire_error
+
+                # Tencent can send an error envelope without an error field.
+                if not _wire_error(frame):
+                    continue
+                detail = frame
             else:
                 continue
             # Replay a self-contained terminal stream after closing the old hop.
@@ -924,7 +931,7 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
         if result[0] == "stream":
             stream = result[1]
             try:
-                failed, detail, first, rest = await _peek_stream(stream)
+                failed, detail, first, rest = await _peek_stream(stream, channel=bound.channel)
             except BaseException:
                 await _close_stream(stream)
                 raise
@@ -959,7 +966,7 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
                 result = _as_provider_error(await _chat_after_bind_no_echo(sub, hop_payload, api_key_info))
                 if result[0] == "stream":
                     stream = result[1]
-                    failed, detail, first, rest = await _peek_stream(stream)
+                    failed, detail, first, rest = await _peek_stream(stream, channel=channel)
         except Exception as exc:  # a broken hop must not end the walk
             if stream is not None:
                 await _close_stream(stream, account)
@@ -994,7 +1001,12 @@ async def _walk_account_queue(name: str, payload: dict, api_key_info: dict | Non
             if detail is None:
                 last_error = ("error", (503, _empty_stream_error(channel)))
             else:
-                status, retryable = _classify_error(None, detail, channel=channel)
+                wire_status = None
+                if channel in {"workbuddy", "workbuddy-i"}:
+                    from proxy import _wire_status
+
+                    wire_status = _wire_status(detail)
+                status, retryable = _classify_error(wire_status, detail, channel=channel)
                 if not retryable:
                     await _close_stream(rest, account)
                     return ("stream", _replay(first, None))
