@@ -424,6 +424,13 @@ def test_upstream_refusal_without_a_number_preserves_unknown(isolated_db, monkey
     assert routing.quota_exhausted(account) is False
 
 
-def test_upstream_refusal_without_an_account_id_is_a_no_op(isolated_db):
+def test_upstream_refusal_without_an_account_id_is_a_no_op(isolated_db, monkeypatch):
+    calls = []
+
+    async def fetch_quota(account):
+        calls.append(account)
+
+    monkeypatch.setattr(qoder_chat.qoder_quota, "fetch_quota", fetch_quota)
     asyncio.run(qoder_chat.mark_quota_exhausted("qoder", {}))
+    assert calls == []
     assert routing.resource_snapshot({}) == {}

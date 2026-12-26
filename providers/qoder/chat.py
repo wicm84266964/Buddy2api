@@ -689,6 +689,8 @@ async def mark_quota_exhausted(channel: str, account: dict) -> None:
     A billing outage preserves the previous observation. Refusal cooldown and
     queue failover handle the current failure without inventing a zero balance.
     """
+    if _account_id(account) is None:
+        return
     remaining = await _live_remaining(account)
     if remaining is None:
         return
