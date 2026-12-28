@@ -56,9 +56,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           checks="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100")"
-          echo "$checks" | jq -r '.check_runs | sort_by(.name, .started_at) | group_by(.name)[] | last | select(.name != "create tagged release") | [.name, .status, (.conclusion // "")] | @tsv'
-          count="$(echo "$checks" | jq '[.check_runs | sort_by(.name, .started_at) | group_by(.name)[] | last | select(.name != "create tagged release")] | length')"
-          bad="$(echo "$checks" | jq '[.check_runs | sort_by(.name, .started_at) | group_by(.name)[] | last | select(.name != "create tagged release") | select(.status != "completed" or .conclusion != "success")] | length')"
+          echo "$checks" | jq -r '.check_runs | sort_by(.name, .started_at) | group_by(.name)[] | last | select(.name != "create tagged release" and .name != "publish container image") | [.name, .status, (.conclusion // "")] | @tsv'
+          count="$(echo "$checks" | jq '[.check_runs | sort_by(.name, .started_at) | group_by(.name)[] | last | select(.name != "create tagged release" and .name != "publish container image")] | length')"
+          bad="$(echo "$checks" | jq '[.check_runs | sort_by(.name, .started_at) | group_by(.name)[] | last | select(.name != "create tagged release" and .name != "publish container image") | select(.status != "completed" or .conclusion != "success")] | length')"
           [[ "$count" -gt 0 && "$bad" -eq 0 ]] || { echo "All CI checks must pass before release." >&2; exit 1; }
       - name: Create immutable tag and GitHub release
         env:
