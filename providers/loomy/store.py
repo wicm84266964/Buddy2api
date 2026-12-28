@@ -20,12 +20,14 @@ def loomy_roots() -> list[Path]:
     explicit = os.environ.get("CB_LOOMY_AUTH_DIR", "").strip()
     if explicit:
         roots.append(Path(explicit).expanduser())
+    home = Path.home()
+    roots.append(home / ".loomy")
     public = os.environ.get("PUBLIC", "").strip()
     if public:
         roots.append(Path(public) / "Loomy")
     else:
         roots.append(Path(r"C:\Users\Public\Loomy"))
-    roots.append(Path.home() / "Loomy")
+    roots.append(home / "Loomy")
     if os.environ.get("APPDATA"):
         roots.append(Path(os.environ["APPDATA"]) / "Loomy")
     seen: set[str] = set()
@@ -64,7 +66,10 @@ def _session_files(root: Path) -> list[Path]:
 
 def _desktop_session(path: Path) -> dict:
     if path.name != "leveldb" or not path.is_dir():
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(document, dict) and not document.get("updatedAt") and not document.get("obtainedAt"):
+            document["updatedAt"] = path.stat().st_mtime_ns // 1_000_000
+        return document
     try:
         import plyvel_next as leveldb
     except ImportError:
@@ -195,7 +200,7 @@ def upsert_account(parsed: dict) -> dict:
 def discover() -> dict:
     existing = {str(row.get("uid")) for row in db.list_accounts(provider=CHANNEL_ID) if row.get("uid")}
     dirs = []
-    files = []
+    candidates: dict[str | Path, tuple[int, dict]] = {}
     for root in loomy_roots():
         exists = root.exists()
         dirs.append({"path": str(root), "exists": exists, "file_count": 0})
@@ -204,7 +209,13 @@ def discover() -> dict:
         found = _session_files(root)
         dirs[-1]["file_count"] = len(found)
         for path in found:
-            files.append(_file_meta(path, existing))
+            # Upgrades can leave the same user in multiple stores. Import only
+            # the newest session, preferring the first root on equal timestamps.
+            uid, expiry, meta = _file_meta(path, existing)
+            key = uid or path
+            if key not in candidates or expiry > candidates[key][0]:
+                candidates[key] = (expiry, meta)
+    files = [meta for _, meta in candidates.values()]
     return {
         "dirs": dirs,
         "files": files,
@@ -215,8 +226,9 @@ def discover() -> dict:
     }
 
 
-def _file_meta(path: Path, existing: set[str]) -> dict:
+def _file_meta(path: Path, existing: set[str]) -> tuple[str, int, dict]:
     reason = ""
+    expiry = 0
     valid = False
     uid = ""
     name = path.name
@@ -224,16 +236,17 @@ def _file_meta(path: Path, existing: set[str]) -> dict:
         parsed = session_to_account(_desktop_session(path), source=str(path))
         valid = bool(parsed.get("access_token"))
         uid = str(parsed.get("uid") or "")
+        expiry = parsed["expires_at"]
         name = parsed.get("nickname") or name
     except Exception as exc:
         reason = str(exc)[:160]
     masked = (uid[:6] + "…") if len(uid) > 6 else uid
-    return {
+    return uid, expiry, {
         "channel": CHANNEL_ID,
         "path": str(path),
         "valid": valid,
         "reason": reason,
-        "account_name": name,
+        "account_name": masked if name == uid else name,
         "uid_masked": masked,
         "already_imported": bool(uid and uid in existing),
     }
@@ -276,7 +289,7 @@ def newest_local_session(uid: str) -> dict | None:
             if wanted and str(parsed.get("uid") or "") != wanted:
                 continue
             updated = int(parsed.get("expires_at") or 0)
-            if updated >= newest_ms:
+            if updated > newest_ms:
                 newest = parsed
                 newest_ms = updated
     return newest
