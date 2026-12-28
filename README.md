@@ -4,9 +4,9 @@
 
 > 把本机已经登录的消费级 AI 客户端，接成 OpenAI 兼容接口，给 Codex、OpenCode、Cherry Studio、NextChat 等用。默认打开 Work Buddy / CodeBuddy、Qoder、千问办公（QwenWork）、TraeWork、讯飞 Loomy、商汤小浣熊；管理页下拉选其中一个。一次请求只走一个通道。QClaw 已停止运营，通道已下架，积分请改用 WorkBuddy。
 
-当前版本 **2.2.30**。默认通道含 WorkBuddy 国内/国际、Qoder 中国/国际、千问办公、TraeWork、Loomy、小浣熊。没有登录凭证的渠道不会出现在模型列表里。这个项目只供你本人持有的账号在本机使用。不要公开部署，也不要把登录凭据、API Key、数据库文件发给别人。
+当前版本 **2.2.31**。默认通道含 WorkBuddy 国内/国际、Qoder 中国/国际、千问办公、TraeWork、Loomy、小浣熊。没有登录凭证的渠道不会出现在模型列表里。这个项目只供你本人持有的账号在本机使用。不要公开部署，也不要把登录凭据、API Key、数据库文件发给别人。
 
-2.2.30 修复了 WorkBuddy 旧文件覆盖浏览器登录态的问题，收起弹窗后可继续等待扫码结果。Trae CN 与 TRAE SOLO CN 分别使用对应的续期配置。Loomy 支持新版 LevelDB 登录存储，QwenWork 兼容 `raw_usage` 用量尾帧。源码升级请先执行 `python -m pip install -r requirements.txt` 并重启。详见[发布说明](docs/releases/v2.2.30.md)。
+2.2.31 支持从 Loomy 2.0.2 的 `%USERPROFILE%\.loomy` 目录导入账号。升级后重启服务，在「账号」页重新检测 Loomy 即可。详见[发布说明](docs/releases/v2.2.31.md)。
 
 **仅限自己的账号。严禁使用接码平台、批量注册或任何批量方式薅羊毛。** 不要把网关公开给别人用，也不要代领或倒卖额度。
 
@@ -20,7 +20,7 @@ Buddy2api 在本机提供 `http://127.0.0.1:8787/v1`。你在官方客户端里�
 
 Qoder 中国版读 `%APPDATA%\com.qodercn.app.stable\auth.v1.dat`，国际版读 `%APPDATA%\com.qoder.app.stable\auth.v1.dat`。两边的登录文件、模型目录和令牌不共用。额度在领取结果和官方余额里看。工具调用交回本机客户端。
 
-讯飞 Loomy 兼容旧版 `auth-session.json` 和新版桌面客户端的本地 LevelDB。每日额度由上游自动发放，一键领取只核对到账余额；长对话发送前按 16 万 token 预算裁旧历史。设置页「上下文预算」可通过下拉框分别配置各渠道，选择「全选」可批量应用预算；填 0 关闭发送前裁剪。除 Loomy 外各渠道默认关闭，保存后对后续请求生效。商汤小浣熊读本机 `auth.json`，一键领取会触发每日发放。新版客户端在 `%USERPROFILE%\.office-raccoon\agent\config\auth.json`，旧版 `%USERPROFILE%\.box-agent\config\auth.json` 仍会扫描。文件里没有用户编号时，按登录 token 的用户标识分开保存；换号后再导入不会覆盖已经导入的另一个号。官方客户端如果在退出时作废旧登录，已保存的号仍会失效，需要在那个号还登录着的时候导入。两家都用自己的请求头，不走 WorkBuddy 的 CLI 指纹。
+讯飞 Loomy 兼容旧版 `auth-session.json` 和新版桌面客户端的本地 LevelDB。新旧目录同时存在时，同一账号只导入时间最新的会话。每日额度由上游自动发放，一键领取只核对到账余额；长对话发送前按 16 万 token 预算裁旧历史。设置页「上下文预算」可通过下拉框分别配置各渠道，选择「全选」可批量应用预算；填 0 关闭发送前裁剪。除 Loomy 外各渠道默认关闭，保存后对后续请求生效。商汤小浣熊读本机 `auth.json`，一键领取会触发每日发放。新版客户端在 `%USERPROFILE%\.office-raccoon\agent\config\auth.json`，旧版 `%USERPROFILE%\.box-agent\config\auth.json` 仍会扫描。文件里没有用户编号时，按登录 token 的用户标识分开保存；换号后再导入不会覆盖已经导入的另一个号。官方客户端如果在退出时作废旧登录，已保存的号仍会失效，需要在那个号还登录着的时候导入。两家都用自己的请求头，不走 WorkBuddy 的 CLI 指纹。
 
 ```powershell
 python server.py
@@ -34,7 +34,7 @@ python server.py
 | Qoder 国际 | 开 | `%APPDATA%\com.qoder.app.stable\auth.v1.dat` |
 | 千问办公 QwenWork | 开 | `%APPDATA%\QwenWorkCN` |
 | TraeWork | 开 | `%APPDATA%\TRAE SOLO CN\User\globalStorage`，新装 Trae 也扫 `%APPDATA%\Trae CN\User\globalStorage` |
-| 讯飞 Loomy | 开 | `%APPDATA%\Loomy\Local Storage\leveldb`、`%PUBLIC%\Loomy\*\userData\auth-session.json` |
+| 讯飞 Loomy | 开 | `%USERPROFILE%\.loomy\Local Storage\leveldb`（2.0.2）、`%APPDATA%\Loomy\Local Storage\leveldb`、`%PUBLIC%\Loomy\*\userData\auth-session.json` |
 | 商汤小浣熊 | 开 | `%USERPROFILE%\.office-raccoon\agent\config\auth.json`，旧版仍读 `%USERPROFILE%\.box-agent\config\auth.json` |
 
 路径不对时可用 `CB_AUTH_DIR`、`CB_QODER_USER_DATA_DIR`、`CB_QODER_I_USER_DATA_DIR`、`CB_QWENWORK_AUTH_DIR`、`CB_TRAEWORK_AUTH_DIR`、`CB_LOOMY_AUTH_DIR`、`CB_XHX_AUTH_DIR` 指定。各通道的登录文件不要混在同一个目录。只要其中一家时，可设 `CB_GATEWAY_PROVIDERS=workbuddy` 收窄。
@@ -126,7 +126,7 @@ python server.py
 
 ### Docker
 
-官方镜像只发到 GitHub Container Registry，不发 Docker Hub。地址是 `ghcr.io/wicm84266964/buddy2api`，目前只有 `linux/amd64`。正式版发版成功后会推送同名标签，例如 `ghcr.io/wicm84266964/buddy2api:v2.2.30`，并移动 `latest`。预发布不移动 `latest`。请固定版本标签，不要默认追踪 `latest`。
+官方镜像只发到 GitHub Container Registry，不发 Docker Hub。地址是 `ghcr.io/wicm84266964/buddy2api`，目前只有 `linux/amd64`。正式版发版成功后会推送同名标签，例如 `ghcr.io/wicm84266964/buddy2api:v2.2.31`，并移动 `latest`。预发布不移动 `latest`。请固定版本标签，不要默认追踪 `latest`。
 
 第一次推送后，GitHub Packages 里的包可能是私有的。仓库所有者需要在包设置里把它改成公开，匿名 `docker pull` 才可用。这一步只做一次。
 
@@ -145,13 +145,13 @@ docker compose up -d
 不克隆源码时：
 
 ```powershell
-docker pull ghcr.io/wicm84266964/buddy2api:v2.2.30
+docker pull ghcr.io/wicm84266964/buddy2api:v2.2.31
 docker run -d --name buddy2api --restart unless-stopped `
   -p 127.0.0.1:8787:8787 `
   -v buddy2api-data:/app/data `
   -e CB_GATEWAY_ADMIN_TOKEN="cb-admin-请换成足够长的随机值" `
   -e CB_DOCKER=1 `
-  ghcr.io/wicm84266964/buddy2api:v2.2.30
+  ghcr.io/wicm84266964/buddy2api:v2.2.31
 ```
 
 ### 其他启动方式

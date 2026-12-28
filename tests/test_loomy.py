@@ -105,7 +105,8 @@ def test_session_import_and_model_headers():
 
 
 @pytest.mark.parametrize("encoding,tag", [("latin-1", b"\x01"), ("utf-16-le", b"\x00")])
-def test_loomy_local_storage_is_read_only_and_honors_logout(isolated_db, tmp_path, monkeypatch, encoding, tag):
+@pytest.mark.parametrize("data_dir", ["home/.loomy", "Loomy"], ids=["loomy-2.0.2", "legacy-appdata"])
+def test_loomy_local_storage_is_read_only_and_honors_logout(isolated_db, tmp_path, monkeypatch, encoding, tag, data_dir):
     import control_plane
     from providers.loomy import store
     try:
@@ -117,7 +118,7 @@ def test_loomy_local_storage_is_read_only_and_honors_logout(isolated_db, tmp_pat
     monkeypatch.setenv("PUBLIC", str(tmp_path / "public"))
     monkeypatch.setattr(store.Path, "home", lambda: tmp_path / "home")
     monkeypatch.delenv("CB_LOOMY_AUTH_DIR", raising=False)
-    root = tmp_path / "Loomy" / "Local Storage" / "leveldb"
+    root = tmp_path / data_dir / "Local Storage" / "leveldb"
     root.mkdir(parents=True)
     key = b"_file://\x00\x01loomy-auth-session"
     doc = {"session": "synthetic-current", "userid": "user-1", "phone": "test",
@@ -152,6 +153,43 @@ def test_loomy_local_storage_is_read_only_and_honors_logout(isolated_db, tmp_pat
     assert preview["valid_count"] == 0
     assert "关闭 Loomy" in preview["files"][0]["reason"]
     assert "private-path" not in json.dumps(preview)
+
+
+@pytest.mark.parametrize("legacy_time,expected", [
+    (1_800_000_000, "home"), (1_800_000_001, "home"), (1_800_000_002, "legacy"),
+])
+def test_loomy_upgrade_picks_newest_session_per_user(isolated_db, tmp_path, monkeypatch, legacy_time, expected):
+    import control_plane
+    from providers.loomy import store
+    try:
+        import plyvel_next as leveldb
+    except ImportError:
+        import plyvel as leveldb
+
+    monkeypatch.setattr(store.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "app"))
+    monkeypatch.setenv("PUBLIC", str(tmp_path / "public"))
+    monkeypatch.delenv("CB_LOOMY_AUTH_DIR", raising=False)
+    uid = "same-user-long-id"
+    for folder, session, updated in [
+        ("home/.loomy", "home", 1_800_000_001), ("app/Loomy", "legacy", legacy_time),
+    ]:
+        root = tmp_path / folder / "Local Storage" / "leveldb"
+        root.mkdir(parents=True)
+        with leveldb.DB(str(root), create_if_missing=True) as live:
+            doc = {"session": session, "userid": uid, "updatedAt": updated}
+            live.put(b"_file://\x00\x01loomy-auth-session", b"\x01" + json.dumps(doc).encode())
+    old = tmp_path / "public/Loomy/other/userData/auth-session.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"session": "other-login", "userid": "other"}), encoding="utf-8")
+
+    preview = control_plane.discover("loomy")
+    assert preview["valid_count"] == 2
+    assert uid not in json.dumps(preview)
+    result = control_plane.import_channel("loomy", preview["preview_token"], None)
+    assert (result["imported"], result["updated"]) == (2, 0)
+    assert {a["uid"]: a["access_token"] for a in db.list_accounts()} == {uid: expected, "other": "other-login"}
+    assert store.newest_local_session(uid)["access_token"] == expected
 
 
 def test_models_and_daily_balance_parse():
