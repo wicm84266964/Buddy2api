@@ -572,6 +572,10 @@ def _classify_error(status, detail, *, channel=None) -> tuple[int, bool]:
               or _http_error_status(error.get("status_code"))
               or _http_error_status(outer.get("status")) or _http_error_status(outer.get("status_code"))
               or code_status)
+    if status == 400 and channel == "qwenwork":
+        from providers.qwenwork.chat import is_retryable_bad_request
+
+        return status, is_retryable_bad_request(code)
     if "local_rate_limit" in (code, kind):
         return 429, True
     # A provider can wrap a deterministic request rejection in a 503. Only
