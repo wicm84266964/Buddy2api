@@ -365,6 +365,8 @@ def test_chat_preserves_bounded_upstream_errors(monkeypatch, stream, wire, statu
         (400, {"code": "insufficient_quota", "type": "invalid_request_error"}, True, "quota"),
         (400, {"code": "insufficient_balance", "type": "invalid_request_error"}, True, "balance"),
         (400, {"type": "insufficient_balance"}, False, "type-only-balance"),
+        (400, {"code": "400", "type": "invalid_request_error"}, False, "deterministic-400"),
+        (400, {"code": "upstream_timeout", "type": "server_error"}, False, "timeout-label-400"),
         (500, {"code": "invalid_image_format", "type": "authentication_error"}, False, "invalid-image"),
         (503, {"code": "invalid_parameter", "type": "server_error"}, False, "explicit-503"),
         (503, {"code": "invalid_request_error", "type": "server_error"}, False, "request-code-503"),
@@ -2023,3 +2025,165 @@ def test_daily_bucket_keeps_the_fraction_of_a_day(isolated_db):
     assert 0 < routing.urgency_days(fresh, "qwenwork") <= 1
     assert routing.urgency_days(fresh, "qwenwork") == days
     assert routing.urgency_source(fresh, "qwenwork") == "quota"
+
+
+@pytest.mark.parametrize("empty_content", ["", None, " ", "\n\t"])
+@pytest.mark.parametrize("role", ["tool", "user", "assistant"])
+def test_qwenwork_empty_message_content_gets_placeholder(role, empty_content):
+    message = {"role": role, "content": empty_content}
+    if role == "tool":
+        message["tool_call_id"] = "call_1"
+    body, raw, _ = build_body({"model": "kimi-k3.2-flash", "messages": [message]})
+    assert body["messages"][-1]["content"] == "(empty)"
+    assert json.loads(raw) == body
+
+
+@pytest.mark.parametrize("empty_content", ["", None, "  "])
+def test_qwenwork_tool_call_history_uses_placeholder(empty_content):
+    payload = {
+        "model": "qwenwork/kimi-k3.2-flash",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Check status"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "run_cmd", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": empty_content},
+            {"role": "user", "content": "Continue"},
+        ],
+    }
+    body, _, _ = build_body(payload)
+    assert body["messages"][2]["content"] == " "
+    assert body["messages"][3]["content"] == "(empty)"
+    assert body["messages"][3]["tool_call_id"] == "call_1"
+
+
+def test_qwenwork_repairs_dangling_tool_calls():
+    payload = {"model": "qwork-advanced", "messages": [
+        {"role": "user", "content": "Check status"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "run_cmd", "arguments": "{}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": ""},
+        {"role": "user", "content": "Continue"},
+    ]}
+    body, _, _ = build_body(payload)
+    calls = body["messages"][1]["tool_calls"]
+    assert [call["id"] for call in calls] == ["call_1"]
+    assert body["messages"][2]["content"] == "(empty)"
+
+
+def test_qwenwork_preserves_supported_images_and_nonempty_content():
+    payload = {"model": "qwork-advanced", "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "inspect"},
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}},
+        ]},
+    ]}
+    body, _, _ = build_body(payload)
+    assert body["messages"][0]["content"] == payload["messages"][0]["content"]
+    assert body["chat_context"]["imageUrls"] == ["https://example.test/a.png"]
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_qwenwork_missing_content_is_treated_as_empty(role):
+    message = {"role": role}
+    if role == "tool":
+        message["tool_call_id"] = "call_1"
+    _, raw, _ = build_body({"model": "kimi-k3.2-flash", "messages": [message]})
+    assert json.loads(raw)["messages"] == [{**message, "content": "(empty)"}]
+    assert "content" not in message
+
+
+@pytest.mark.parametrize("keys", [("tool_calls", "tool_call_id"), ("toolCalls", "toolCallId")])
+def test_qwenwork_completed_tool_turn_keeps_calls_and_reasoning(keys):
+    calls_key, result_key = keys
+    call = {"id": "call_1", "type": "function", "function": {"name": "inspect", "arguments": "{}"}}
+    reasoning = "plan"
+    messages = [
+        {"role": "assistant", calls_key: [call], "reasoning_content": reasoning},
+        {"role": "tool", result_key: "call_1"},
+        {"role": "developer"},
+    ]
+    body, _, _ = build_body({"model": "kimi-k3.2-flash", "messages": messages})
+    assert body["messages"] == [
+        {"role": "assistant", "tool_calls": [call], "content": " ", "reasoning_content": reasoning},
+        {"role": "tool", "tool_call_id": "call_1", "content": "(empty)"},
+        {"role": "developer"},
+    ]
+    assert "content" not in messages[0] and "content" not in messages[1]
+
+
+def test_qwenwork_repair_keeps_multimodal_tool_result_and_assistant_fields():
+    calls = [{"id": name, "type": "function", "function": {"name": "inspect", "arguments": "{}"}}
+             for name in ("keep", "drop")]
+    image = {"type": "image_url", "image_url": {"url": "https://example.test/fixture.png"}}
+    assistant = {"role": "assistant", "tool_calls": calls, "reasoning_content": "plan", "content": "look"}
+    result = {"role": "tool", "tool_call_id": "keep", "content": [image]}
+    prompt = {"role": "user", "content": "Continue"}
+    body, _, _ = build_body({"model": "qwork-advanced", "messages": [assistant, prompt, result]})
+    assert body["messages"] == [dict(assistant, tool_calls=calls[:1]), result, prompt]
+    assert body["chat_context"]["imageUrls"] == [image["image_url"]["url"]]
+    assert len(assistant["tool_calls"]) == 2
+
+
+def test_qwenwork_nonprose_assistant_uses_wire_sentinel():
+    history = [{"role": "assistant", "reasoning_content": "plan", "content": []},
+               {"role": "user", "content": [{"type": "text", "text": " real text "}]},
+               {"role": "assistant", "function_call": {"name": "inspect", "arguments": "{}"}}]
+    body, _, _ = build_body({"model": "kimi-k3.2-flash", "messages": history})
+    assert body["messages"] == [dict(history[0], content=" "), dict(history[1], content="real text"),
+                               dict(history[2], content=" ")]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_qwenwork_deterministic_400_is_not_retried(monkeypatch, stream):
+    from contextlib import asynccontextmanager
+    from functools import partial
+    import httpx
+    from providers.qwenwork import chat
+
+    attempts = []
+    failures = []
+    error = {"statusCodeValue": 400, "body": json.dumps({
+        "code": "400", "message": "Error in upstream response",
+    })}
+
+    @asynccontextmanager
+    async def slot(account):
+        yield
+
+    def respond(request):
+        attempts.append(request.headers["test-account"])
+        return httpx.Response(200, content=b"data: " + json.dumps(error).encode() + b"\n\n")
+
+    async def pick(tried):
+        return {"id": 1}
+
+    monkeypatch.setattr(chat, "_pick", pick)
+    monkeypatch.setattr(chat.auth_manager, "account_attempt_limit", lambda channel: 3)
+    monkeypatch.setattr(chat.auth_manager, "mark_account_failure", lambda *args: failures.append(args))
+    monkeypatch.setattr(chat, "_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(chat, "_packed_request", lambda *args: (
+        "https://qwenwork.invalid/chat", {"test-account": "1"}, "{}",
+    ))
+    monkeypatch.setattr(chat.rate_limiter, "account_slot", slot)
+    monkeypatch.setattr(chat.httpx, "AsyncClient",
+                        partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)))
+
+    async def run():
+        payload = {"model": "kimi-k3.2-flash", "stream": stream,
+                   "messages": [{"role": "tool", "tool_call_id": "call_1", "content": ""}]}
+        kind, value = await chat.chat_completions(payload, None)
+        if stream:
+            assert b"Error in upstream response" in await anext(value)
+            await value.aclose()
+        else:
+            assert kind == "error"
+            assert value[0] == 400
+            assert value[1]["error"]["message"] == "Error in upstream response"
+
+    asyncio.run(run())
+    assert attempts == ["1"]
+    assert failures == []

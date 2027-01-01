@@ -116,6 +116,7 @@ def _log(api_key_info, account, model_name, stream, prompt_t, completion_t, tota
 
 
 _IMAGE_PLACEHOLDER = "[image omitted]"
+_EMPTY_CONTENT_PLACEHOLDER = "(empty)"
 _UNSUPPORTED_CONTENT_PLACEHOLDER = "[unsupported content]"
 _TEXT_PART_LIMIT = 16 * 1024
 
@@ -164,11 +165,12 @@ def _content_parts(value, *, supports_images: bool) -> list[dict]:
     return [{"type": "text", "text": str(value)}]
 
 
-def _content_for_model(value, *, supports_images: bool, force_text: bool = False):
+def _content_for_model(value, *, supports_images: bool, force_text: bool = False, empty_placeholder: str = ""):
     parts = _content_parts(value, supports_images=supports_images and not force_text)
     if not force_text and supports_images and any(part.get("type") == "image_url" for part in parts):
         return parts
-    return "\n".join(part.get("text", _IMAGE_PLACEHOLDER) for part in parts).strip()
+    text = "\n".join(part.get("text", _IMAGE_PLACEHOLDER) for part in parts).strip()
+    return text or empty_placeholder
 
 
 def _model_supports_images(model: str) -> bool:
@@ -176,25 +178,81 @@ def _model_supports_images(model: str) -> bool:
 
     return supports_images("qwenwork", model)
 
-def _split_messages(payload: dict, *, supports_images: bool = False) -> tuple[str, list]:
-    system_parts = []
-    messages = []
-    for item in payload.get("messages") or []:
-        if not isinstance(item, dict):
+def _tool_result_id(item: dict) -> str:
+    if item.get("role") == "tool":
+        return str(item.get("tool_call_id") or item.get("toolCallId") or "")
+    return ""
+
+
+def _repair_tool_history(source: list[dict]) -> list[dict]:
+    """Trim unanswered calls within their assistant turn, without flattening content."""
+    out = []
+    index = 0
+    while index < len(source):
+        item = source[index]
+        index += 1
+        calls = item.get("tool_calls") or item.get("toolCalls")
+        if item.get("role") != "assistant" or not isinstance(calls, list) or not calls:
+            out.append(item)
             continue
+        end = index
+        while end < len(source) and source[end].get("role") != "assistant":
+            end += 1
+        turn = source[index:end]
+        index = end
+        answered = {_tool_result_id(message) for message in turn} - {""}
+        surviving = [call for call in calls if isinstance(call, dict)
+                     and str(call.get("id") or "") in answered]
+        if len(surviving) == len(calls):
+            out.extend((item, *turn))
+            continue
+        assistant = dict(item)
+        assistant.pop("toolCalls", None)
+        assistant.pop("tool_calls", None)
+        if surviving:
+            assistant["tool_calls"] = surviving
+        out.append(assistant)
+        # Keep matched results next to their repaired call, retaining all fields
+        # so multimodal and structured tool output reach the normal renderer.
+        ids = {str(call["id"]) for call in surviving}
+        out.extend(message for message in turn if _tool_result_id(message) in ids)
+        out.extend(message for message in turn if _tool_result_id(message) not in ids)
+    return out
+
+
+def _split_messages(payload: dict, *, supports_images: bool = False) -> tuple[str, list]:
+    source = [item for item in payload.get("messages") or [] if isinstance(item, dict)]
+    system_parts = []
+    out = []
+    for item in _repair_tool_history(source):
         role = item.get("role") or "user"
         if role == "system":
-            content = _content_for_model(item.get("content") or "", supports_images=False, force_text=True)
+            content = _content_for_model(item.get("content"), supports_images=False, force_text=True)
             if content:
                 system_parts.append(str(content))
             continue
         normalized = dict(item)
-        if "content" in normalized:
+        if role == "assistant" and "toolCalls" in normalized:
+            calls = normalized.pop("toolCalls")
+            if not normalized.get("tool_calls") and isinstance(calls, list):
+                normalized["tool_calls"] = calls
+        if role == "tool" and "toolCallId" in normalized:
+            call_id = normalized.pop("toolCallId")
+            if not normalized.get("tool_call_id") and call_id:
+                normalized["tool_call_id"] = call_id
+        if role in {"user", "tool", "assistant"} or "content" in item:
+            placeholder = _EMPTY_CONTENT_PLACEHOLDER if role in {"user", "tool", "assistant"} else ""
+            if role == "assistant" and any(normalized.get(key) for key in (
+                "tool_calls", "function_call", "reasoning_content", "reasoning", "refusal", "audio",
+            )):
+                # These turns already have non-text output. Use the gateway's
+                # wire sentinel, not synthetic assistant prose.
+                placeholder = " "
             normalized["content"] = _content_for_model(
-                normalized.get("content"), supports_images=supports_images
+                item.get("content"), supports_images=supports_images, empty_placeholder=placeholder,
             )
-        messages.append(normalized)
-    return "\n\n".join(system_parts), messages
+        out.append(normalized)
+    return "\n\n".join(system_parts), out
 
 
 def _prompt_context(messages: list) -> tuple[str, list[str] | None]:
@@ -456,6 +514,11 @@ _BALANCE_QUOTA_CODES = frozenset({
 })
 
 
+def is_retryable_bad_request(code: str) -> bool:
+    """QwenWork 400 is account-specific only for explicit balance/quota codes."""
+    return code in _BALANCE_QUOTA_CODES
+
+
 def _invalid_input(detail: dict) -> bool:
     error = detail.get("error") if isinstance(detail, dict) else None
     if not isinstance(error, dict):
@@ -466,9 +529,9 @@ def _invalid_input(detail: dict) -> bool:
         return True
     if status in _ACCOUNT_RETRYABLE_STATUS:
         return False
-    if status == 400 and code in _BALANCE_QUOTA_CODES:
-        return False
-    if status in (400, 413, 422):
+    if status == 400:
+        return not is_retryable_bad_request(code)
+    if status in (413, 422):
         return True
     if status != 500 and (code in _GENERIC_AUTH_LABELS or kind in _GENERIC_AUTH_LABELS):
         return True
