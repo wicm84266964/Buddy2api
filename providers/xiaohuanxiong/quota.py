@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 from providers.protocol import QuotaSnapshot
 from providers.xiaohuanxiong.constants import CHANNEL_ID, ORIGIN, POINTS_BASE
@@ -110,7 +110,7 @@ def _row(
 
 
 async def _get(url: str, token: str) -> tuple[int, dict]:
-    async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=20.0) as client:
+    async with http_pool.async_client(timeout=20.0, client_cls=httpx.AsyncClient) as client:
         response = await client.get(url, headers=client_headers(token))
     try:
         payload = response.json()

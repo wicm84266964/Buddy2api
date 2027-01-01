@@ -26,6 +26,76 @@ DB_PATH = Path(os.environ.get("CB_GATEWAY_DB_PATH", Path(__file__).parent / "cod
 _lock = threading.Lock()
 _CREDENTIAL_FIELDS = ("access_token", "refresh_token", "session_state")
 
+# Thread-local connection pool + process-wide read cache invalidated on writes
+# and on external changes (detected via SQLite's PRAGMA data_version).
+_local = threading.local()
+_conn_registry_lock = threading.Lock()
+_open_conns: set[sqlite3.Connection] = set()
+
+_cache_lock = threading.RLock()
+_cache_db_path: str = ""
+_cache_gen: int = 0
+_settings_cache: dict[str, tuple[bool, bool, Any]] = {}  # key -> (exists, is_immutable, val_or_raw)
+_accounts_all_cache: list[dict] | None = None
+_accounts_by_id_cache: dict[int, dict] | None = None
+_resource_cache: dict[int, tuple[dict, int] | None] = {}
+_api_keys_by_hash_cache: dict[str, dict | None] = {}
+_has_api_keys_cache: bool | None = None
+
+
+def invalidate_cache() -> None:
+    """Clear all in-memory read caches."""
+    global _accounts_all_cache, _accounts_by_id_cache, _has_api_keys_cache, _cache_gen
+    with _cache_lock:
+        _cache_gen += 1
+        _settings_cache.clear()
+        _accounts_all_cache = None
+        _accounts_by_id_cache = None
+        _resource_cache.clear()
+        _api_keys_by_hash_cache.clear()
+        _has_api_keys_cache = None
+
+
+def close_cached_connections() -> None:
+    """Close all thread-local pooled SQLite connections."""
+    with _conn_registry_lock:
+        conns = list(_open_conns)
+        _open_conns.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if hasattr(_local, "conn"):
+        _local.conn = None
+        _local.db_path = None
+        _local.data_version = None
+
+
+def _copy_account(acc: dict) -> dict:
+    copied = dict(acc)
+    extra = copied.get("extra")
+    if isinstance(extra, dict):
+        copied["extra"] = dict(extra)
+    return copied
+
+
+def _copy_resource_payload(payload: dict) -> dict:
+    copied = dict(payload)
+    packages = copied.get("packages")
+    if isinstance(packages, list):
+        copied["packages"] = [dict(p) if isinstance(p, dict) else p for p in packages]
+    return copied
+
+
+def _copy_api_key(info: dict) -> dict:
+    copied = dict(info)
+    if isinstance(copied.get("allowed_models"), list):
+        copied["allowed_models"] = list(copied["allowed_models"])
+    if isinstance(copied.get("account_domain_filter"), list):
+        copied["account_domain_filter"] = list(copied["account_domain_filter"])
+    return copied
+
 
 def _hash_api_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -98,45 +168,30 @@ def _query_range_totals(conn: sqlite3.Connection, start_ts: int, end_ts: int) ->
     row = conn.execute(
         """
         SELECT COUNT(*) as requests,
-               COALESCE(SUM(total_tokens),0) as tokens,
-               COALESCE(SUM(credit),0) as credit,
-               COALESCE(AVG(duration_ms),0) as avg_duration_ms
+               COALESCE(SUM(total_tokens), 0) as tokens,
+               COALESCE(SUM(credit), 0) as credit,
+               COALESCE(AVG(duration_ms), 0) as avg_duration_ms,
+               COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299
+                                  AND finish_reason NOT IN ('error', 'content_filter')
+                                 THEN 1 ELSE 0 END), 0) as success,
+               COALESCE(SUM(CASE WHEN status_code < 200 OR status_code >= 300
+                                  OR finish_reason = 'error'
+                                 THEN 1 ELSE 0 END), 0) as errors,
+               COALESCE(SUM(CASE WHEN finish_reason = 'content_filter'
+                                 THEN 1 ELSE 0 END), 0) as filtered
         FROM logs WHERE created_at >= ? AND created_at < ?
         """,
         (start_ts, end_ts),
     ).fetchone()
-    success = conn.execute(
-        """
-        SELECT COUNT(*) as c FROM logs
-        WHERE created_at >= ? AND created_at < ?
-          AND status_code BETWEEN 200 AND 299
-          AND finish_reason NOT IN ('error', 'content_filter')
-        """,
-        (start_ts, end_ts),
-    ).fetchone()["c"]
-    errors = conn.execute(
-        """
-        SELECT COUNT(*) as c FROM logs
-        WHERE created_at >= ? AND created_at < ?
-          AND (status_code < 200 OR status_code >= 300 OR finish_reason='error')
-        """,
-        (start_ts, end_ts),
-    ).fetchone()["c"]
-    filtered = conn.execute(
-        """
-        SELECT COUNT(*) as c FROM logs
-        WHERE created_at >= ? AND created_at < ? AND finish_reason='content_filter'
-        """,
-        (start_ts, end_ts),
-    ).fetchone()["c"]
     requests = int(row["requests"] or 0)
+    success = int(row["success"] or 0)
     return {
         "requests": requests,
         "tokens": int(row["tokens"] or 0),
         "credit": round(float(row["credit"] or 0), 4),
-        "success": int(success or 0),
-        "errors": int(errors or 0),
-        "filtered": int(filtered or 0),
+        "success": success,
+        "errors": int(row["errors"] or 0),
+        "filtered": int(row["filtered"] or 0),
         "success_rate": round((success / requests * 100) if requests else 0, 2),
         "avg_duration_ms": int(row["avg_duration_ms"] or 0),
     }
@@ -270,7 +325,87 @@ def get_conn() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
     return conn
+
+
+_ORIG_GET_CONN = get_conn
+
+
+def _sync_cache_version(conn: sqlite3.Connection, path_str: str) -> None:
+    """Invalidate in-process caches if DB_PATH changed or another connection wrote."""
+    global _cache_db_path
+    dv = conn.execute("PRAGMA data_version").fetchone()[0]
+    local_dv = getattr(_local, "data_version", None)
+    if _cache_db_path != path_str or local_dv != dv:
+        with _cache_lock:
+            if _cache_db_path != path_str or local_dv != dv:
+                _cache_db_path = path_str
+                invalidate_cache()
+        _local.data_version = dv
+
+
+@contextmanager
+def _borrowed_conn():
+    """Reuse a thread-local SQLite connection for the active DB_PATH.
+
+    Falls back to a fresh get_conn() if get_conn has been monkeypatched.
+    """
+    if get_conn is not _ORIG_GET_CONN:
+        conn = get_conn()
+        try:
+            yield conn
+        finally:
+            conn.close()
+        return
+
+    path_str = str(DB_PATH)
+    conn = getattr(_local, "conn", None)
+    cached_path = getattr(_local, "db_path", None)
+    if conn is not None and cached_path != path_str:
+        with _conn_registry_lock:
+            _open_conns.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = None
+        _local.conn = None
+        _local.db_path = None
+        _local.data_version = None
+
+    if conn is None:
+        conn = _ORIG_GET_CONN()
+        _local.conn = conn
+        _local.db_path = path_str
+        _local.data_version = None
+        with _conn_registry_lock:
+            _open_conns.add(conn)
+
+    try:
+        _sync_cache_version(conn, path_str)
+    except sqlite3.ProgrammingError:
+        # Connection was closed externally (e.g. close_cached_connections).
+        with _conn_registry_lock:
+            _open_conns.discard(conn)
+        conn = _ORIG_GET_CONN()
+        _local.conn = conn
+        _local.db_path = path_str
+        _local.data_version = None
+        with _conn_registry_lock:
+            _open_conns.add(conn)
+        _sync_cache_version(conn, path_str)
+
+    try:
+        yield conn
+    except BaseException:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            pass
+        raise
 
 
 @contextmanager
@@ -335,8 +470,11 @@ def _account_dict(row: sqlite3.Row) -> dict:
 
 def init_db():
     with _lock:
+        close_cached_connections()
+        invalidate_cache()
         conn = get_conn()
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS accounts (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -475,6 +613,7 @@ def init_db():
         conn.execute("PRAGMA optimize")
         conn.commit()
         conn.close()
+        invalidate_cache()
 
 
 def _migrate_accounts(conn: sqlite3.Connection):
@@ -752,6 +891,75 @@ def _prune_logs(conn: sqlite3.Connection):
 # Accounts
 # ============================================================
 
+def _invalidate_accounts_cache() -> None:
+    global _accounts_all_cache, _accounts_by_id_cache, _cache_gen
+    with _cache_lock:
+        _cache_gen += 1
+        _accounts_all_cache = None
+        _accounts_by_id_cache = None
+
+
+def _invalidate_api_keys_cache() -> None:
+    global _has_api_keys_cache, _cache_gen
+    with _cache_lock:
+        _cache_gen += 1
+        _api_keys_by_hash_cache.clear()
+        _has_api_keys_cache = None
+
+
+def _snapshot_accounts(
+    conn: sqlite3.Connection,
+    *,
+    provider: Optional[str] = None,
+    active_only: bool = False,
+) -> list[dict]:
+    global _accounts_all_cache, _accounts_by_id_cache
+    with _cache_lock:
+        if _accounts_all_cache is not None:
+            return [
+                _copy_account(a)
+                for a in _accounts_all_cache
+                if (not provider or a.get("provider") == provider)
+                and (not active_only or a.get("status") == "active")
+            ]
+        gen = _cache_gen
+    rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
+    loaded = [_account_dict(r) for r in rows]
+    by_id = {int(acc["id"]): acc for acc in loaded}
+    with _cache_lock:
+        if _cache_gen == gen:
+            _accounts_all_cache = loaded
+            _accounts_by_id_cache = by_id
+        return [
+            _copy_account(a)
+            for a in loaded
+            if (not provider or a.get("provider") == provider)
+            and (not active_only or a.get("status") == "active")
+        ]
+
+
+def _snapshot_account(conn: sqlite3.Connection, aid: int) -> Optional[dict]:
+    global _accounts_all_cache, _accounts_by_id_cache
+    try:
+        key = int(aid)
+    except (TypeError, ValueError):
+        return None
+    with _cache_lock:
+        if _accounts_by_id_cache is not None:
+            acc = _accounts_by_id_cache.get(key)
+            return _copy_account(acc) if acc is not None else None
+        gen = _cache_gen
+    rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
+    loaded = [_account_dict(r) for r in rows]
+    by_id = {int(acc["id"]): acc for acc in loaded}
+    with _cache_lock:
+        if _cache_gen == gen:
+            _accounts_all_cache = loaded
+            _accounts_by_id_cache = by_id
+        acc = by_id.get(key)
+        return _copy_account(acc) if acc is not None else None
+
+
 def add_account(data: dict) -> int:
     data = _protect_account_data(data)
     now = int(time.time())
@@ -762,39 +970,42 @@ def add_account(data: dict) -> int:
     provider = str(data.get("provider") or "workbuddy").strip() or "workbuddy"
     extra_text = _extra_text(data.get("extra"))
     with _lock:
-        conn = get_conn()
-        cur = conn.execute("""
-            INSERT INTO accounts
-                (name, uid, nickname, phone, account_type, access_token, refresh_token,
-                 expires_at, refresh_expires_at, domain, enterprise_id, session_state,
-                 status, weight, priority, credit_limit, credit_baseline, provider, extra,
-                 created_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """, (
-            _account_text(data.get("name")) or "",
-            _account_text(data.get("uid")) or "",
-            _account_text(data.get("nickname")) or "",
-            _account_text(data.get("phone")) or "",
-            _account_text(data.get("account_type")) or "personal",
-            _account_text(data.get("access_token")) or "",
-            _account_text(data.get("refresh_token")) or "",
-            _epoch_int(data.get("expires_at")),
-            _epoch_int(data.get("refresh_expires_at")),
-            _account_text(data.get("domain")) or "www.codebuddy.cn",
-            _account_text(data.get("enterprise_id")) or "",
-            _account_text(data.get("session_state")) or "",
-            _account_text(data.get("status")) or "active",
-            weight,
-            priority,
-            credit_limit,
-            credit_baseline,
-            provider,
-            extra_text,
-            now, now,
-        ))
-        aid = cur.lastrowid
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            cur = conn.execute("""
+                INSERT INTO accounts
+                    (name, uid, nickname, phone, account_type, access_token, refresh_token,
+                     expires_at, refresh_expires_at, domain, enterprise_id, session_state,
+                     status, weight, priority, credit_limit, credit_baseline, provider, extra,
+                     created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (
+                _account_text(data.get("name")) or "",
+                _account_text(data.get("uid")) or "",
+                _account_text(data.get("nickname")) or "",
+                _account_text(data.get("phone")) or "",
+                _account_text(data.get("account_type")) or "personal",
+                _account_text(data.get("access_token")) or "",
+                _account_text(data.get("refresh_token")) or "",
+                _epoch_int(data.get("expires_at")),
+                _epoch_int(data.get("refresh_expires_at")),
+                _account_text(data.get("domain")) or "www.codebuddy.cn",
+                _account_text(data.get("enterprise_id")) or "",
+                _account_text(data.get("session_state")) or "",
+                _account_text(data.get("status")) or "active",
+                weight,
+                priority,
+                credit_limit,
+                credit_baseline,
+                provider,
+                extra_text,
+                now, now,
+            ))
+            aid = cur.lastrowid
+            conn.commit()
+        _invalidate_accounts_cache()
+        if aid is not None:
+            with _cache_lock:
+                _resource_cache.pop(int(aid), None)
         return aid
 
 
@@ -835,76 +1046,118 @@ def update_account(aid: int, data: dict):
     values.append(now)
     values.append(aid)
     with _lock:
-        conn = get_conn()
-        conn.execute(f"UPDATE accounts SET {','.join(fields)} WHERE id=?", values)
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute(f"UPDATE accounts SET {','.join(fields)} WHERE id=?", values)
+            conn.commit()
+        _invalidate_accounts_cache()
 
 
 def delete_account(aid: int):
     with _lock:
-        conn = get_conn()
-        conn.execute("DELETE FROM account_resource_cache WHERE account_id=?", (aid,))
-        conn.execute("DELETE FROM account_checkin_cache WHERE account_id=?", (aid,))
-        conn.execute("DELETE FROM accounts WHERE id=?", (aid,))
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute("DELETE FROM account_resource_cache WHERE account_id=?", (aid,))
+            conn.execute("DELETE FROM account_checkin_cache WHERE account_id=?", (aid,))
+            conn.execute("DELETE FROM accounts WHERE id=?", (aid,))
+            conn.commit()
+        _invalidate_accounts_cache()
+        with _cache_lock:
+            try:
+                _resource_cache.pop(int(aid), None)
+            except (TypeError, ValueError):
+                _resource_cache.clear()
 
 
 def get_account(aid: int) -> Optional[dict]:
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
-    conn.close()
-    return _account_dict(row) if row else None
+    if get_conn is not _ORIG_GET_CONN:
+        with _borrowed_conn() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
+            return _account_dict(row) if row else None
+    with _borrowed_conn() as conn:
+        return _snapshot_account(conn, aid)
 
 
 def list_accounts(*, provider: Optional[str] = None) -> list[dict]:
-    conn = get_conn()
-    if provider:
-        rows = conn.execute(
-            "SELECT * FROM accounts WHERE provider=? ORDER BY id",
-            (provider,),
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
-    conn.close()
-    return [_account_dict(r) for r in rows]
+    if get_conn is not _ORIG_GET_CONN:
+        with _borrowed_conn() as conn:
+            if provider:
+                rows = conn.execute(
+                    "SELECT * FROM accounts WHERE provider=? ORDER BY id",
+                    (provider,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
+            return [_account_dict(r) for r in rows]
+    with _borrowed_conn() as conn:
+        return _snapshot_accounts(conn, provider=provider)
 
 
 def get_active_accounts(provider: str = "workbuddy") -> list[dict]:
     if not provider:
         raise ValueError("get_active_accounts requires provider")
-    conn = get_conn()
-    rows = conn.execute(
-        """
-        SELECT * FROM accounts
-        WHERE status='active' AND provider=?
-        ORDER BY priority DESC,
-                 (CAST(total_requests AS REAL) / CASE WHEN weight > 0 THEN weight ELSE 1 END) ASC,
-                 total_requests ASC,
-                 id ASC
-        """,
-        (provider,),
-    ).fetchall()
-    conn.close()
-    return [_account_dict(r) for r in rows]
+    if get_conn is not _ORIG_GET_CONN:
+        with _borrowed_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM accounts
+                WHERE status='active' AND provider=?
+                ORDER BY priority DESC,
+                         (CAST(total_requests AS REAL) / CASE WHEN weight > 0 THEN weight ELSE 1 END) ASC,
+                         total_requests ASC,
+                         id ASC
+                """,
+                (provider,),
+            ).fetchall()
+            return [_account_dict(r) for r in rows]
+    with _borrowed_conn() as conn:
+        active = _snapshot_accounts(conn, provider=provider, active_only=True)
+        active.sort(
+            key=lambda a: (
+                -(int(a.get("priority") or 0)),
+                float(a.get("total_requests") or 0) / (int(a.get("weight") or 1) if int(a.get("weight") or 0) > 0 else 1),
+                int(a.get("total_requests") or 0),
+                int(a.get("id") or 0),
+            )
+        )
+        return active
+
+
+def _update_account_usage_cache(aid: int, tokens: int, credit: float, now: int) -> None:
+    global _cache_gen
+    if get_conn is not _ORIG_GET_CONN:
+        _invalidate_accounts_cache()
+        return
+    try:
+        key = int(aid)
+    except (TypeError, ValueError):
+        _invalidate_accounts_cache()
+        return
+    with _cache_lock:
+        _cache_gen += 1
+        if _accounts_by_id_cache is not None:
+            acc = _accounts_by_id_cache.get(key)
+            if acc is not None:
+                acc["total_requests"] = int(acc.get("total_requests") or 0) + 1
+                acc["total_tokens"] = int(acc.get("total_tokens") or 0) + int(tokens or 0)
+                acc["total_credits"] = float(acc.get("total_credits") or 0) + float(credit or 0)
+                acc["last_used_at"] = now
+                acc["updated_at"] = now
 
 
 def account_increment_usage(aid: int, tokens: int, credit: float):
     now = int(time.time())
     with _lock:
-        conn = get_conn()
-        conn.execute("""
-            UPDATE accounts SET
-                total_requests = total_requests + 1,
-                total_tokens = total_tokens + ?,
-                total_credits = total_credits + ?,
-                last_used_at = ?,
-                updated_at = ?
-            WHERE id=?
-        """, (tokens, credit, now, now, aid))
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute("""
+                UPDATE accounts SET
+                    total_requests = total_requests + 1,
+                    total_tokens = total_tokens + ?,
+                    total_credits = total_credits + ?,
+                    last_used_at = ?,
+                    updated_at = ?
+                WHERE id=?
+            """, (tokens, credit, now, now, aid))
+            conn.commit()
+        _update_account_usage_cache(aid, tokens, credit, now)
 
 
 # ============================================================
@@ -941,53 +1194,65 @@ def _write_account_resource_cache(account_id: int, payload: dict, *, merge: bool
     safe_payload["stale"] = False
     safe_payload["updated_at"] = int(safe_payload.get("updated_at") or now)
     with _lock:
-        conn = get_conn()
-        # Carry the highest quota ever seen forward. Routing uses it as the
-        # denominator of "how empty is this account", because the current
-        # remaining value alone cannot tell 3/3 from 3/3000.
-        previous_peak = None
-        stored = {}
-        row = conn.execute(
-            "SELECT payload FROM account_resource_cache WHERE account_id=?",
-            (account_id,),
-        ).fetchone()
-        if row:
-            try:
-                stored = json.loads(row["payload"] or "{}")
-                if not isinstance(stored, dict):
+        with _borrowed_conn() as conn:
+            # Carry the highest quota ever seen forward. Routing uses it as the
+            # denominator of "how empty is this account", because the current
+            # remaining value alone cannot tell 3/3 from 3/3000.
+            previous_peak = None
+            stored = {}
+            row = conn.execute(
+                "SELECT payload FROM account_resource_cache WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+            if row:
+                try:
+                    stored = json.loads(row["payload"] or "{}")
+                    if not isinstance(stored, dict):
+                        stored = {}
+                    previous_peak = _payload_remaining(stored)
+                    stored_peak = stored.get("peak_remaining")
+                    if stored_peak not in (None, ""):
+                        stored_peak = float(stored_peak)
+                        if previous_peak is None or stored_peak > previous_peak:
+                            previous_peak = stored_peak
+                except (json.JSONDecodeError, TypeError, ValueError):
                     stored = {}
-                previous_peak = _payload_remaining(stored)
-                stored_peak = stored.get("peak_remaining")
-                if stored_peak not in (None, ""):
-                    stored_peak = float(stored_peak)
-                    if previous_peak is None or stored_peak > previous_peak:
-                        previous_peak = stored_peak
-            except (json.JSONDecodeError, TypeError, ValueError):
-                stored = {}
-                previous_peak = None
-        if merge:
-            # A partial observation (one quota reading, one deadline) must not
-            # erase the keys it did not look at — the expiry a check-in cached
-            # and the number a quota check measured have to survive each other.
-            merged = dict(stored)
-            merged.update(safe_payload)
-            safe_payload = merged
-        current = _payload_remaining(safe_payload)
-        peak = max([v for v in (previous_peak, current) if v is not None], default=None)
-        if peak is not None:
-            safe_payload["peak_remaining"] = peak
-        conn.execute(
-            """
-            INSERT INTO account_resource_cache (account_id, payload, updated_at)
-            VALUES (?,?,?)
-            ON CONFLICT(account_id) DO UPDATE SET
-                payload=excluded.payload,
-                updated_at=excluded.updated_at
-            """,
-            (account_id, json.dumps(safe_payload, ensure_ascii=False), safe_payload["updated_at"]),
-        )
-        conn.commit()
-        conn.close()
+                    previous_peak = None
+            if merge:
+                # A partial observation (one quota reading, one deadline) must not
+                # erase the keys it did not look at — the expiry a check-in cached
+                # and the number a quota check measured have to survive each other.
+                merged = dict(stored)
+                merged.update(safe_payload)
+                safe_payload = merged
+            current = _payload_remaining(safe_payload)
+            peak = max([v for v in (previous_peak, current) if v is not None], default=None)
+            if peak is not None:
+                safe_payload["peak_remaining"] = peak
+            conn.execute(
+                """
+                INSERT INTO account_resource_cache (account_id, payload, updated_at)
+                VALUES (?,?,?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    payload=excluded.payload,
+                    updated_at=excluded.updated_at
+                """,
+                (account_id, json.dumps(safe_payload, ensure_ascii=False), safe_payload["updated_at"]),
+            )
+            conn.commit()
+        global _cache_gen
+        with _cache_lock:
+            _cache_gen += 1
+            if get_conn is not _ORIG_GET_CONN:
+                _resource_cache.clear()
+            else:
+                try:
+                    _resource_cache[int(account_id)] = (
+                        _copy_resource_payload(safe_payload),
+                        int(safe_payload["updated_at"]),
+                    )
+                except (TypeError, ValueError):
+                    _resource_cache.clear()
     return safe_payload
 
 
@@ -1007,22 +1272,62 @@ def merge_account_resource_cache(account_id: int, payload: dict) -> dict:
 
 
 def get_account_resource_cache(account_id: int) -> Optional[dict]:
-    conn = get_conn()
-    row = conn.execute(
-        "SELECT payload, updated_at FROM account_resource_cache WHERE account_id=?",
-        (account_id,),
-    ).fetchone()
-    conn.close()
-    if not row:
-        return None
     try:
-        payload = json.loads(row["payload"] or "{}")
-    except (json.JSONDecodeError, TypeError):
+        aid = int(account_id)
+    except (TypeError, ValueError):
         return None
-    payload["cached"] = True
-    payload["cache_updated_at"] = int(row["updated_at"] or payload.get("updated_at") or 0)
-    payload["age_seconds"] = max(0, int(time.time()) - int(payload["cache_updated_at"] or 0))
-    return payload
+    if get_conn is not _ORIG_GET_CONN:
+        with _borrowed_conn() as conn:
+            row = conn.execute(
+                "SELECT payload, updated_at FROM account_resource_cache WHERE account_id=?",
+                (aid,),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                return None
+            payload["cached"] = True
+            payload["cache_updated_at"] = int(row["updated_at"] or payload.get("updated_at") or 0)
+            payload["age_seconds"] = max(0, int(time.time()) - int(payload["cache_updated_at"] or 0))
+            return payload
+
+    with _borrowed_conn() as conn:
+        with _cache_lock:
+            if aid in _resource_cache:
+                entry = _resource_cache[aid]
+                if entry is None:
+                    return None
+                cached_payload, updated_at = entry
+                payload = _copy_resource_payload(cached_payload)
+                cache_ts = int(updated_at or payload.get("updated_at") or 0)
+                payload["cached"] = True
+                payload["cache_updated_at"] = cache_ts
+                payload["age_seconds"] = max(0, int(time.time()) - cache_ts)
+                return payload
+            gen = _cache_gen
+        row = conn.execute(
+            "SELECT payload, updated_at FROM account_resource_cache WHERE account_id=?",
+            (aid,),
+        ).fetchone()
+        if not row:
+            with _cache_lock:
+                if _cache_gen == gen:
+                    _resource_cache[aid] = None
+            return None
+        try:
+            parsed = json.loads(row["payload"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return None
+        updated_at = int(row["updated_at"] or parsed.get("updated_at") or 0)
+        with _cache_lock:
+            if _cache_gen == gen:
+                _resource_cache[aid] = (_copy_resource_payload(parsed), updated_at)
+        parsed["cached"] = True
+        parsed["cache_updated_at"] = updated_at
+        parsed["age_seconds"] = max(0, int(time.time()) - updated_at)
+        return parsed
 
 
 def claim_auto_checkin(day: date) -> bool:
@@ -1045,29 +1350,27 @@ def upsert_account_checkin_cache(account_id: int, payload: dict):
     safe_payload["stale"] = False
     safe_payload["updated_at"] = int(safe_payload.get("updated_at") or now)
     with _lock:
-        conn = get_conn()
-        conn.execute(
-            """
-            INSERT INTO account_checkin_cache (account_id, checkin_date, payload, updated_at)
-            VALUES (?,?,?,?)
-            ON CONFLICT(account_id) DO UPDATE SET
-                checkin_date=excluded.checkin_date,
-                payload=excluded.payload,
-                updated_at=excluded.updated_at
-            """,
-            (account_id, checkin_date, json.dumps(safe_payload, ensure_ascii=False), safe_payload["updated_at"]),
-        )
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO account_checkin_cache (account_id, checkin_date, payload, updated_at)
+                VALUES (?,?,?,?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    checkin_date=excluded.checkin_date,
+                    payload=excluded.payload,
+                    updated_at=excluded.updated_at
+                """,
+                (account_id, checkin_date, json.dumps(safe_payload, ensure_ascii=False), safe_payload["updated_at"]),
+            )
+            conn.commit()
 
 
 def get_account_checkin_cache(account_id: int, today_only: bool = True) -> Optional[dict]:
-    conn = get_conn()
-    row = conn.execute(
-        "SELECT checkin_date, payload, updated_at FROM account_checkin_cache WHERE account_id=?",
-        (account_id,),
-    ).fetchone()
-    conn.close()
+    with _borrowed_conn() as conn:
+        row = conn.execute(
+            "SELECT checkin_date, payload, updated_at FROM account_checkin_cache WHERE account_id=?",
+            (account_id,),
+        ).fetchone()
     if not row:
         return None
     if today_only and row["checkin_date"] != date.today().isoformat():
@@ -1097,28 +1400,28 @@ def add_api_key(key: str, name: str, allowed_models: Optional[list] = None,
     channel = str(default_channel or "workbuddy").strip() or "workbuddy"
     domain_filter = json.dumps(account_domain_filter) if account_domain_filter else None
     with _lock:
-        conn = get_conn()
-        cur = conn.execute("""
-            INSERT INTO api_keys
-                (key_prefix, key_hash, key_secret, name, status, allowed_models,
-                 daily_limit, client_type, default_channel, account_domain_filter, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
-        """, (
-            _key_prefix(key),
-            _hash_api_key(key),
-            credential_crypto.encrypt_secret(key, DB_PATH),
-            name,
-            "active",
-            models_json,
-            limit,
-            client_type,
-            channel,
-            domain_filter,
-            now,
-        ))
-        kid = cur.lastrowid
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            cur = conn.execute("""
+                INSERT INTO api_keys
+                    (key_prefix, key_hash, key_secret, name, status, allowed_models,
+                     daily_limit, client_type, default_channel, account_domain_filter, created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """, (
+                _key_prefix(key),
+                _hash_api_key(key),
+                credential_crypto.encrypt_secret(key, DB_PATH),
+                name,
+                "active",
+                models_json,
+                limit,
+                client_type,
+                channel,
+                domain_filter,
+                now,
+            ))
+            kid = cur.lastrowid
+            conn.commit()
+        _invalidate_api_keys_cache()
         return kid
 
 
@@ -1138,48 +1441,91 @@ def update_api_key(kid: int, data: dict):
         return
     values.append(kid)
     with _lock:
-        conn = get_conn()
-        conn.execute(f"UPDATE api_keys SET {','.join(fields)} WHERE id=?", values)
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute(f"UPDATE api_keys SET {','.join(fields)} WHERE id=?", values)
+            conn.commit()
+        _invalidate_api_keys_cache()
 
 
 def delete_api_key(kid: int):
     with _lock:
-        conn = get_conn()
-        conn.execute("DELETE FROM api_keys WHERE id=?", (kid,))
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute("DELETE FROM api_keys WHERE id=?", (kid,))
+            conn.commit()
+        _invalidate_api_keys_cache()
+
+
+def has_api_keys() -> bool:
+    """Fast check for whether any API key row exists."""
+    global _has_api_keys_cache
+    if list_api_keys is not _ORIG_LIST_API_KEYS:
+        return bool(list_api_keys())
+    if get_conn is not _ORIG_GET_CONN:
+        with _borrowed_conn() as conn:
+            return conn.execute("SELECT 1 FROM api_keys LIMIT 1").fetchone() is not None
+    with _borrowed_conn() as conn:
+        with _cache_lock:
+            if _has_api_keys_cache is not None:
+                return _has_api_keys_cache
+            gen = _cache_gen
+        exists = conn.execute("SELECT 1 FROM api_keys LIMIT 1").fetchone() is not None
+        with _cache_lock:
+            if _cache_gen == gen:
+                _has_api_keys_cache = exists
+        return exists
 
 
 def get_api_key_by_key(key: str) -> Optional[dict]:
-    conn = get_conn()
-    row = conn.execute("SELECT * FROM api_keys WHERE key_hash=? AND status='active'", (_hash_api_key(key),)).fetchone()
-    conn.close()
-    if not row:
-        return None
-    d = dict(row)
-    d.pop("key_hash", None)
-    d.pop("key_secret", None)
-    d.pop("key", None)
-    d["allowed_models"] = _load_allowed_models(d.get("allowed_models"))
-    d["account_domain_filter"] = _load_domain_filter(d.get("account_domain_filter"))
-    return d
+    key_hash = _hash_api_key(key)
+    if get_conn is not _ORIG_GET_CONN:
+        with _borrowed_conn() as conn:
+            row = conn.execute("SELECT * FROM api_keys WHERE key_hash=? AND status='active'", (key_hash,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d.pop("key_hash", None)
+            d.pop("key_secret", None)
+            d.pop("key", None)
+            d["allowed_models"] = _load_allowed_models(d.get("allowed_models"))
+            d["account_domain_filter"] = _load_domain_filter(d.get("account_domain_filter"))
+            return d
+
+    with _borrowed_conn() as conn:
+        with _cache_lock:
+            if key_hash in _api_keys_by_hash_cache:
+                cached = _api_keys_by_hash_cache[key_hash]
+                return _copy_api_key(cached) if cached is not None else None
+            gen = _cache_gen
+        row = conn.execute("SELECT * FROM api_keys WHERE key_hash=? AND status='active'", (key_hash,)).fetchone()
+        if not row:
+            with _cache_lock:
+                if _cache_gen == gen and len(_api_keys_by_hash_cache) < 256:
+                    _api_keys_by_hash_cache[key_hash] = None
+            return None
+        d = dict(row)
+        d.pop("key_hash", None)
+        d.pop("key_secret", None)
+        d.pop("key", None)
+        d["allowed_models"] = _load_allowed_models(d.get("allowed_models"))
+        d["account_domain_filter"] = _load_domain_filter(d.get("account_domain_filter"))
+        with _cache_lock:
+            if _cache_gen == gen:
+                _api_keys_by_hash_cache[key_hash] = _copy_api_key(d)
+        return d
 
 
 def list_api_keys(*, include_secret: bool = False) -> list[dict]:
-    conn = get_conn()
-    rows = conn.execute(
-        """
-        SELECT k.*, COALESCE(u.request_count, 0) AS today_requests
-        FROM api_keys AS k
-        LEFT JOIN api_key_daily_usage AS u
-          ON u.api_key_id=k.id AND u.usage_date=?
-        ORDER BY k.id DESC
-        """,
-        (date.today().isoformat(),),
-    ).fetchall()
-    conn.close()
+    with _borrowed_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT k.*, COALESCE(u.request_count, 0) AS today_requests
+            FROM api_keys AS k
+            LEFT JOIN api_key_daily_usage AS u
+              ON u.api_key_id=k.id AND u.usage_date=?
+            ORDER BY k.id DESC
+            """,
+            (date.today().isoformat(),),
+        ).fetchall()
     result = []
     for r in rows:
         d = dict(r)
@@ -1197,13 +1543,15 @@ def list_api_keys(*, include_secret: bool = False) -> list[dict]:
     return result
 
 
+_ORIG_LIST_API_KEYS = list_api_keys
+
+
 def get_api_key_daily_requests(kid: int) -> int:
-    conn = get_conn()
-    row = conn.execute(
-        "SELECT request_count AS c FROM api_key_daily_usage WHERE api_key_id=? AND usage_date=?",
-        (kid, date.today().isoformat()),
-    ).fetchone()
-    conn.close()
+    with _borrowed_conn() as conn:
+        row = conn.execute(
+            "SELECT request_count AS c FROM api_key_daily_usage WHERE api_key_id=? AND usage_date=?",
+            (kid, date.today().isoformat()),
+        ).fetchone()
     return int(row["c"] if row else 0)
 
 
@@ -1211,7 +1559,7 @@ def reserve_api_key_request(kid: int, daily_limit: int) -> bool:
     """Atomically reserve one daily request slot for an API key."""
     today = date.today().isoformat()
     with _lock:
-        with connection() as conn:
+        with _borrowed_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT request_count FROM api_key_daily_usage WHERE api_key_id=? AND usage_date=?",
@@ -1234,19 +1582,38 @@ def reserve_api_key_request(kid: int, daily_limit: int) -> bool:
             return True
 
 
+def _update_api_key_usage_cache(kid: int, tokens: int, now: int) -> None:
+    global _cache_gen
+    if get_conn is not _ORIG_GET_CONN:
+        _invalidate_api_keys_cache()
+        return
+    try:
+        key = int(kid)
+    except (TypeError, ValueError):
+        _invalidate_api_keys_cache()
+        return
+    with _cache_lock:
+        _cache_gen += 1
+        for info in _api_keys_by_hash_cache.values():
+            if info is not None and info.get("id") == key:
+                info["total_requests"] = int(info.get("total_requests") or 0) + 1
+                info["total_tokens"] = int(info.get("total_tokens") or 0) + int(tokens or 0)
+                info["last_used_at"] = now
+
+
 def api_key_increment_usage(kid: int, tokens: int):
     now = int(time.time())
     with _lock:
-        conn = get_conn()
-        conn.execute("""
-            UPDATE api_keys SET
-                total_requests = total_requests + 1,
-                total_tokens = total_tokens + ?,
-                last_used_at = ?
-            WHERE id=?
-        """, (tokens, now, kid))
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute("""
+                UPDATE api_keys SET
+                    total_requests = total_requests + 1,
+                    total_tokens = total_tokens + ?,
+                    last_used_at = ?
+                WHERE id=?
+            """, (tokens, now, kid))
+            conn.commit()
+        _update_api_key_usage_cache(kid, tokens, now)
 
 
 # ============================================================
@@ -1266,33 +1633,32 @@ def _resolved_of(data: dict) -> str:
 def add_log(data: dict):
     now = int(time.time())
     with _lock:
-        conn = get_conn()
-        conn.execute("""
-            INSERT INTO logs
-                (api_key_id, api_key_name, account_id, account_name, model, stream,
-                 prompt_tokens, completion_tokens, total_tokens, credit,
-                 finish_reason, duration_ms, status_code, error_msg, provider, resolved_model, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """, (
-            data.get("api_key_id"), data.get("api_key_name"),
-            data.get("account_id"), data.get("account_name"),
-            data.get("model", ""), data.get("stream", 0),
-            data.get("prompt_tokens", 0), data.get("completion_tokens", 0),
-            data.get("total_tokens", 0), data.get("credit", 0),
-            data.get("finish_reason", ""), data.get("duration_ms", 0),
-            data.get("status_code", 200), data.get("error_msg", ""),
-            data.get("provider") or "workbuddy",
-            _resolved_of(data), now,
-        ))
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute("""
+                INSERT INTO logs
+                    (api_key_id, api_key_name, account_id, account_name, model, stream,
+                     prompt_tokens, completion_tokens, total_tokens, credit,
+                     finish_reason, duration_ms, status_code, error_msg, provider, resolved_model, created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (
+                data.get("api_key_id"), data.get("api_key_name"),
+                data.get("account_id"), data.get("account_name"),
+                data.get("model", ""), data.get("stream", 0),
+                data.get("prompt_tokens", 0), data.get("completion_tokens", 0),
+                data.get("total_tokens", 0), data.get("credit", 0),
+                data.get("finish_reason", ""), data.get("duration_ms", 0),
+                data.get("status_code", 200), data.get("error_msg", ""),
+                data.get("provider") or "workbuddy",
+                _resolved_of(data), now,
+            ))
+            conn.commit()
 
 
 def record_request(data: dict):
     """Write a request log and update account/key counters in one transaction."""
     now = int(time.time())
     with _lock:
-        with connection() as conn:
+        with _borrowed_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
@@ -1341,6 +1707,12 @@ def record_request(data: dict):
                     (data.get("total_tokens", 0), now, data["api_key_id"]),
                 )
             conn.commit()
+        if data.get("account_id") and data.get("increment_usage", True):
+            _update_account_usage_cache(
+                data["account_id"], data.get("total_tokens", 0), data.get("credit") or 0, now
+            )
+        if data.get("api_key_id") and data.get("increment_usage", True):
+            _update_api_key_usage_cache(data["api_key_id"], data.get("total_tokens", 0), now)
     from request_logging import note_record
 
     note_record(data)
@@ -1357,7 +1729,7 @@ def prune_logs(retention_days: int | None = None) -> int:
     cutoff_ts = int(time.time()) - retention_days * 86400
     cutoff_date = (date.today() - timedelta(days=retention_days)).isoformat()
     with _lock:
-        with connection() as conn:
+        with _borrowed_conn() as conn:
             cursor = conn.execute("DELETE FROM logs WHERE created_at < ?", (cutoff_ts,))
             conn.execute("DELETE FROM api_key_daily_usage WHERE usage_date < ?", (cutoff_date,))
             conn.commit()
@@ -1434,19 +1806,18 @@ def add_automation_events(events: list[dict]) -> None:
             )
         )
     with _lock:
-        conn = get_conn()
-        conn.executemany(
-            """
-            INSERT INTO automation_events
-                (created_at, source, job, run_id, account_id, account_name,
-                 channel, outcome, ok, status_code, message)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            rows,
-        )
-        _prune_automation_events(conn)
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.executemany(
+                """
+                INSERT INTO automation_events
+                    (created_at, source, job, run_id, account_id, account_name,
+                     channel, outcome, ok, status_code, message)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                rows,
+            )
+            _prune_automation_events(conn)
+            conn.commit()
 
 
 def list_automation_events(limit: int = 100, failures_only: bool = False) -> list[dict]:
@@ -1459,53 +1830,50 @@ def list_automation_events(limit: int = 100, failures_only: bool = False) -> lis
     if failures_only:
         sql += " WHERE outcome IN ('failed', 'error')"
     sql += " ORDER BY id DESC LIMIT ?"
-    conn = get_conn()
-    rows = conn.execute(sql, (limit,)).fetchall()
-    conn.close()
+    with _borrowed_conn() as conn:
+        rows = conn.execute(sql, (limit,)).fetchall()
     return [dict(row) for row in rows]
 
 
 def latest_automation_runs() -> list[dict]:
-    conn = get_conn()
-    anchors = conn.execute(
-        """
-        SELECT source, job, run_id, created_at
-        FROM automation_events
-        WHERE id IN (SELECT MAX(id) FROM automation_events GROUP BY source, job)
-        ORDER BY id DESC
-        """
-    ).fetchall()
-    latest = []
-    for anchor in anchors:
-        stats = conn.execute(
+    with _borrowed_conn() as conn:
+        anchors = conn.execute(
             """
-            SELECT COUNT(*) AS total,
-                   SUM(CASE WHEN outcome IN ('failed', 'error') THEN 1 ELSE 0 END) AS failed
+            SELECT source, job, run_id, created_at
             FROM automation_events
-            WHERE run_id=?
-            """,
-            (anchor["run_id"],),
-        ).fetchone()
-        latest.append(
-            {
-                "source": anchor["source"],
-                "job": anchor["job"],
-                "run_id": anchor["run_id"],
-                "created_at": int(anchor["created_at"] or 0),
-                "total": int(stats["total"] or 0),
-                "failed": int(stats["failed"] or 0),
-            }
-        )
-    conn.close()
+            WHERE id IN (SELECT MAX(id) FROM automation_events GROUP BY source, job)
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        latest = []
+        for anchor in anchors:
+            stats = conn.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN outcome IN ('failed', 'error') THEN 1 ELSE 0 END) AS failed
+                FROM automation_events
+                WHERE run_id=?
+                """,
+                (anchor["run_id"],),
+            ).fetchone()
+            latest.append(
+                {
+                    "source": anchor["source"],
+                    "job": anchor["job"],
+                    "run_id": anchor["run_id"],
+                    "created_at": int(anchor["created_at"] or 0),
+                    "total": int(stats["total"] or 0),
+                    "failed": int(stats["failed"] or 0),
+                }
+            )
     return latest
 
 
 def list_logs(limit: int = 100, offset: int = 0) -> list[dict]:
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT * FROM logs ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)
-    ).fetchall()
-    conn.close()
+    with _borrowed_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM logs ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1557,16 +1925,15 @@ def search_logs(filters: Optional[dict] = None) -> dict:
         values.append(int(end))
 
     sql_where = (" WHERE " + " AND ".join(where)) if where else ""
-    conn = get_conn()
-    total = conn.execute(f"SELECT COUNT(*) AS c FROM logs{sql_where}", values).fetchone()["c"]
-    rows = conn.execute(
-        f"SELECT * FROM logs{sql_where} ORDER BY id DESC LIMIT ? OFFSET ?",
-        [*values, limit, offset],
-    ).fetchall()
-    model_rows = conn.execute(
-        "SELECT DISTINCT model FROM logs WHERE model IS NOT NULL AND model!='' ORDER BY model LIMIT 200"
-    ).fetchall()
-    conn.close()
+    with _borrowed_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM logs{sql_where}", values).fetchone()["c"]
+        rows = conn.execute(
+            f"SELECT * FROM logs{sql_where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*values, limit, offset],
+        ).fetchall()
+        model_rows = conn.execute(
+            "SELECT DISTINCT model FROM logs WHERE model IS NOT NULL AND model!='' ORDER BY model LIMIT 200"
+        ).fetchall()
     return {
         "items": [dict(r) for r in rows],
         "total": int(total or 0),
@@ -1578,42 +1945,70 @@ def search_logs(filters: Optional[dict] = None) -> dict:
 
 def get_stats(period: str = "today") -> dict:
     window = _stats_period_window(period)
-    conn = get_conn()
-    total_requests = conn.execute("SELECT COUNT(*) as c FROM logs").fetchone()["c"]
-    total_tokens = conn.execute("SELECT COALESCE(SUM(total_tokens),0) as s FROM logs").fetchone()["s"]
-    total_credit = conn.execute("SELECT COALESCE(SUM(credit),0) as s FROM logs").fetchone()["s"]
-    success_requests = conn.execute("""
-        SELECT COUNT(*) as c FROM logs
-        WHERE status_code BETWEEN 200 AND 299
-          AND finish_reason NOT IN ('error', 'content_filter')
-    """).fetchone()["c"]
-    error_requests = conn.execute("SELECT COUNT(*) as c FROM logs WHERE status_code < 200 OR status_code >= 300 OR finish_reason='error'").fetchone()["c"]
-    filtered_requests = conn.execute("SELECT COUNT(*) as c FROM logs WHERE finish_reason='content_filter'").fetchone()["c"]
-    avg_duration_ms = conn.execute("SELECT COALESCE(AVG(duration_ms),0) as v FROM logs WHERE duration_ms IS NOT NULL").fetchone()["v"]
-    active_accounts = conn.execute("SELECT COUNT(*) as c FROM accounts WHERE status='active'").fetchone()["c"]
-    total_accounts = conn.execute("SELECT COUNT(*) as c FROM accounts").fetchone()["c"]
-    active_keys = conn.execute("SELECT COUNT(*) as c FROM api_keys WHERE status='active'").fetchone()["c"]
-    total_keys = conn.execute("SELECT COUNT(*) as c FROM api_keys").fetchone()["c"]
+    with _borrowed_conn() as conn:
+        totals = conn.execute(
+            """
+            SELECT COUNT(*) as total_requests,
+                   COALESCE(SUM(total_tokens), 0) as total_tokens,
+                   COALESCE(SUM(credit), 0) as total_credit,
+                   COALESCE(SUM(CASE WHEN status_code BETWEEN 200 AND 299
+                                      AND finish_reason NOT IN ('error', 'content_filter')
+                                     THEN 1 ELSE 0 END), 0) as success_requests,
+                   COALESCE(SUM(CASE WHEN status_code < 200 OR status_code >= 300
+                                      OR finish_reason = 'error'
+                                     THEN 1 ELSE 0 END), 0) as error_requests,
+                   COALESCE(SUM(CASE WHEN finish_reason = 'content_filter'
+                                     THEN 1 ELSE 0 END), 0) as filtered_requests,
+                   COALESCE(AVG(duration_ms), 0) as avg_duration_ms
+            FROM logs
+            """
+        ).fetchone()
+        total_requests = int(totals["total_requests"] or 0)
+        total_tokens = int(totals["total_tokens"] or 0)
+        total_credit = float(totals["total_credit"] or 0)
+        success_requests = int(totals["success_requests"] or 0)
+        error_requests = int(totals["error_requests"] or 0)
+        filtered_requests = int(totals["filtered_requests"] or 0)
+        avg_duration_ms = totals["avg_duration_ms"] or 0
 
-    periods = {item: _period_slice(conn, item) for item in STATS_PERIODS}
-    selected = periods[window["period"]]
-    today_slice = periods["today"]
-    daily = periods["30d"]["daily"] if window["period"] == "30d" else periods["7d"]["daily"]
+        acc_counts = conn.execute(
+            """
+            SELECT COUNT(*) as total_accounts,
+                   COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END), 0) as active_accounts
+            FROM accounts
+            """
+        ).fetchone()
+        active_accounts = int(acc_counts["active_accounts"] or 0)
+        total_accounts = int(acc_counts["total_accounts"] or 0)
 
-    account_stats = conn.execute("""
-        SELECT id, name, nickname, status, total_requests, total_tokens, total_credits, last_used_at
-        FROM accounts
-        ORDER BY status='active' DESC, total_requests DESC, id ASC
-        LIMIT 5
-    """).fetchall()
+        key_counts = conn.execute(
+            """
+            SELECT COUNT(*) as total_keys,
+                   COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END), 0) as active_keys
+            FROM api_keys
+            """
+        ).fetchone()
+        active_keys = int(key_counts["active_keys"] or 0)
+        total_keys = int(key_counts["total_keys"] or 0)
 
-    recent_logs = conn.execute("""
-        SELECT id, api_key_name, account_name, model, provider, resolved_model, stream, total_tokens, credit,
-               finish_reason, duration_ms, status_code, error_msg, created_at
-        FROM logs ORDER BY id DESC LIMIT 8
-    """).fetchall()
+        periods = {item: _period_slice(conn, item) for item in STATS_PERIODS}
+        selected = periods[window["period"]]
+        today_slice = periods["today"]
+        daily = periods["30d"]["daily"] if window["period"] == "30d" else periods["7d"]["daily"]
 
-    conn.close()
+        account_stats = conn.execute("""
+            SELECT id, name, nickname, status, total_requests, total_tokens, total_credits, last_used_at
+            FROM accounts
+            ORDER BY status='active' DESC, total_requests DESC, id ASC
+            LIMIT 5
+        """).fetchall()
+
+        recent_logs = conn.execute("""
+            SELECT id, api_key_name, account_name, model, provider, resolved_model, stream, total_tokens, credit,
+                   finish_reason, duration_ms, status_code, error_msg, created_at
+            FROM logs ORDER BY id DESC LIMIT 8
+        """).fetchall()
+
     return {
         "total_requests": total_requests,
         "total_tokens": total_tokens,
@@ -1653,36 +2048,75 @@ def get_stats(period: str = "today") -> dict:
 # Settings
 # ============================================================
 
-def get_setting(key: str, default: Any = None) -> Any:
-    conn = get_conn()
-    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-    conn.close()
-    if row is None:
-        return default
-    val = row["value"]
+def _decode_setting_raw(raw: str) -> tuple[bool, Any]:
+    """Parse a raw settings value; returns (is_immutable, parsed_or_raw)."""
     try:
-        return json.loads(val)
+        parsed = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
-        return val
+        return True, raw
+    if isinstance(parsed, (int, float, bool, str)) or parsed is None:
+        return True, parsed
+    return False, raw
+
+
+def get_setting(key: str, default: Any = None) -> Any:
+    if get_conn is not _ORIG_GET_CONN:
+        with _borrowed_conn() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if row is None:
+                return default
+            val = row["value"]
+            try:
+                return json.loads(val)
+            except (json.JSONDecodeError, TypeError):
+                return val
+
+    with _borrowed_conn() as conn:
+        with _cache_lock:
+            hit = _settings_cache.get(key)
+            gen = _cache_gen
+        if hit is not None:
+            exists, is_immutable, stored = hit
+            if not exists:
+                return default
+            return stored if is_immutable else json.loads(stored)
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        if row is None:
+            with _cache_lock:
+                if _cache_gen == gen:
+                    _settings_cache[key] = (False, True, None)
+            return default
+        raw = row["value"]
+        is_immutable, stored = _decode_setting_raw(raw)
+        with _cache_lock:
+            if _cache_gen == gen:
+                _settings_cache[key] = (True, is_immutable, stored)
+        return stored if is_immutable else json.loads(stored)
 
 
 def set_setting(key: str, value: Any):
+    global _cache_gen
     val = json.dumps(value) if not isinstance(value, str) else value
     with _lock:
-        conn = get_conn()
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, val),
-        )
-        conn.commit()
-        conn.close()
+        with _borrowed_conn() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, val),
+            )
+            conn.commit()
+        is_immutable, stored = _decode_setting_raw(val)
+        with _cache_lock:
+            _cache_gen += 1
+            if get_conn is not _ORIG_GET_CONN:
+                _settings_cache.clear()
+            else:
+                _settings_cache[key] = (True, is_immutable, stored)
 
 
 def get_all_settings() -> dict:
-    conn = get_conn()
-    rows = conn.execute("SELECT key, value FROM settings").fetchall()
-    conn.close()
+    with _borrowed_conn() as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
     result = {}
     for r in rows:
         try:

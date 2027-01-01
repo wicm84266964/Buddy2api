@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 from providers.protocol import QuotaSnapshot
 from providers.traework.constants import (
@@ -175,7 +175,7 @@ async def _post_checked(
             return current, status_code, {}, error
         refreshed = True
     try:
-        async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
+        async with http_pool.async_client(timeout=timeout, client_cls=httpx.AsyncClient) as client:
             response = await client.post(f"{_host(current)}{path}", headers=auth_headers(current), json=body)
             data = _read_json(response)
             if not refreshed and _is_auth_failure(response.status_code, data):

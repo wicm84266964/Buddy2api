@@ -1115,10 +1115,17 @@ async def keepalive_loop(stop: asyncio.Event) -> None:
     checkin_offsets: dict[str, float] = {}
     # This records only a durable daily claim; it is not a check-in success flag.
     claimed_checkin_day: date | None = None
+    last_pruned_day: date | None = None
     while not stop.is_set():
         now = datetime.now()
         day = now.date()
         today = day.isoformat()
+        if last_pruned_day != day:
+            try:
+                db.prune_logs()
+                last_pruned_day = day
+            except Exception:
+                pass
         fired = {item for item in fired if item.startswith(today)}
         checkin_offsets = {key: value for key, value in checkin_offsets.items() if key.startswith(today)}
         if keepalive_enabled() and automation_due(now, keepalive_hour()):

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import database as db
 from providers.qwenwork.constants import (
@@ -224,7 +224,7 @@ async def _get_wallets(account: dict) -> tuple[int, dict, str]:
     headers = _status_headers(str(account.get("access_token") or ""))
     url = f"{GATEWAY}{WALLETS_PATH}"
     try:
-        async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=20.0) as client:
+        async with http_pool.async_client(timeout=20.0, client_cls=httpx.AsyncClient) as client:
             response = await client.get(url, headers=headers)
     except httpx.HTTPError as exc:
         return 0, {}, str(exc)[:240]

@@ -298,21 +298,17 @@ def admit_model(api_key_info: dict | None, name) -> str:
     return base
 
 
+_CJK_RUN_RE = re.compile(r"[\u3400-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF]+")
+
+
 def _estimate_text_tokens(text: str) -> int:
     """Count CJK and fullwidth characters as one token; other text as about four chars."""
-    cjk = 0
-    other = 0
-    for char in text:
-        code = ord(char)
-        if (
-            0x3400 <= code <= 0x9FFF
-            or 0xF900 <= code <= 0xFAFF
-            or 0x3000 <= code <= 0x303F
-            or 0xFF00 <= code <= 0xFFEF
-        ):
-            cjk += 1
-        else:
-            other += 1
+    if not text:
+        return 0
+    if text.isascii():
+        return (len(text) + 3) // 4
+    cjk = sum(map(len, _CJK_RUN_RE.findall(text)))
+    other = len(text) - cjk
     return cjk + (other + 3) // 4
 
 
@@ -331,6 +327,9 @@ def _estimate_value(value) -> int:
 def estimate_prompt_tokens(payload: dict) -> int:
     """Rough prompt size used only for the Codex pre-flight gate."""
     return max(1, _estimate_value(payload))
+
+
+_DEFAULT_ESTIMATE_PROMPT_TOKENS = estimate_prompt_tokens
 
 
 CODEX_PROMPT_TOKEN_CAP = 500000
@@ -365,19 +364,82 @@ def _tool_ids(item):
 def _trim_history(payload: dict, key: str, limit: int, *, estimate=estimate_prompt_tokens) -> list:
     """Only cut at user boundaries; never split a call from its results."""
     items = payload[key]
-    removed_ids = set()
-    instructions = []
-    for index, item in enumerate(items):
-        if isinstance(item, dict) and item.get("role") == "user" and index > len(instructions):
-            tail = items[index:]
-            if not any(removed_ids & _tool_ids(entry) for entry in tail):
-                payload[key] = instructions + tail
-                if estimate(payload) <= limit:
+    if not items:
+        return items
+
+    item_tool_ids = [_tool_ids(item) for item in items]
+    last_occurrence: dict = {}
+    for index, tids in enumerate(item_tool_ids):
+        for tid in tids:
+            last_occurrence[tid] = index
+
+    # Fast O(N) path for additive built-in estimators: precompute base payload
+    # overhead and per-item token counts once instead of rescanning O(N^2).
+    item_estimator = None
+    if estimate is _DEFAULT_ESTIMATE_PROMPT_TOKENS:
+        item_estimator = _estimate_value
+    elif estimate is _DEFAULT_ESTIMATE_RESPONSES_CHAT and key == "messages":
+        item_estimator = _estimate_responses_chat_message
+
+    if item_estimator is not None:
+        base_tokens = (
+            sum(
+                _estimate_value(k) + _estimate_value(v)
+                for k, v in payload.items()
+                if k != key
+            )
+            + _estimate_value(key)
+        )
+        item_tokens = [item_estimator(item) for item in items]
+        tail_tokens = sum(item_tokens)
+        instructions_tokens = 0
+        instructions = []
+        blocked_until = -1
+        last_valid: tuple[int, int] | None = None
+        for index, item in enumerate(items):
+            if (
+                isinstance(item, dict)
+                and item.get("role") == "user"
+                and index > len(instructions)
+                and blocked_until < index
+            ):
+                last_valid = (index, len(instructions))
+                if max(1, base_tokens + instructions_tokens + tail_tokens) <= limit:
                     break
+            tok = item_tokens[index]
+            tail_tokens -= tok
+            if _is_system_item(item):
+                instructions.append(item)
+                instructions_tokens += tok
+            else:
+                for tid in item_tool_ids[index]:
+                    pos = last_occurrence[tid]
+                    if pos > blocked_until:
+                        blocked_until = pos
+        if last_valid is not None:
+            cut_index, inst_len = last_valid
+            payload[key] = instructions[:inst_len] + items[cut_index:]
+        return payload[key]
+
+    instructions = []
+    blocked_until = -1
+    for index, item in enumerate(items):
+        if (
+            isinstance(item, dict)
+            and item.get("role") == "user"
+            and index > len(instructions)
+            and blocked_until < index
+        ):
+            payload[key] = instructions + items[index:]
+            if estimate(payload) <= limit:
+                break
         if _is_system_item(item):
             instructions.append(item)
         else:
-            removed_ids.update(_tool_ids(item))
+            for tid in item_tool_ids[index]:
+                pos = last_occurrence[tid]
+                if pos > blocked_until:
+                    blocked_until = pos
     return payload[key]
 
 
@@ -413,24 +475,31 @@ def trim_codex_prompt(payload: dict, channel: str, model: str, *, estimate=estim
     )
 
 
+def _estimate_responses_chat_message(msg: dict) -> int:
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return _estimate_value(msg)
+    tokens = _estimate_value({**msg, "content": None})
+    for part in content:
+        if part.get("type") == "image_url":
+            # Dimensions and provider-specific tokenization are unknown here.
+            # Reserve per image, including remote images, rather than charging its encoding.
+            tokens += 256 if part["image_url"].get("detail") == "low" else 1024
+        else:
+            tokens += _estimate_value(part)
+    return tokens
+
+
 def _estimate_responses_chat_prompt(payload: dict) -> int:
     """Budget rendered image parts as vision inputs, not as URL/Base64 text."""
     tokens = _estimate_value({key: value for key, value in payload.items() if key != "messages"})
     tokens += _estimate_text_tokens("messages")
     for msg in payload["messages"]:
-        content = msg.get("content")
-        if not isinstance(content, list):
-            tokens += _estimate_value(msg)
-            continue
-        tokens += _estimate_value({**msg, "content": None})
-        for part in content:
-            if part.get("type") == "image_url":
-                # Dimensions and provider-specific tokenization are unknown here.
-                # Reserve per image, including remote images, rather than charging its encoding.
-                tokens += 256 if part["image_url"].get("detail") == "low" else 1024
-            else:
-                tokens += _estimate_value(part)
+        tokens += _estimate_responses_chat_message(msg)
     return max(1, tokens)
+
+
+_DEFAULT_ESTIMATE_RESPONSES_CHAT = _estimate_responses_chat_prompt
 
 
 def dispatch_payload(payload: dict, inner: str) -> dict:
@@ -460,18 +529,41 @@ def _rewrite_stream_model(stream, original: str):
 
 
 async def _rewrite_stream_model_chunks(stream, original: str):
+    original_json = json.dumps(original, ensure_ascii=False)
+    exact_compact = f'"model":{original_json}'
+    exact_spaced = f'"model": {original_json}'
+    exact_compact_b = exact_compact.encode("utf-8")
+    exact_spaced_b = exact_spaced.encode("utf-8")
     async for chunk in stream:
         if not isinstance(chunk, (bytes, bytearray, str)):
             yield chunk
             continue
-        try:
-            text = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else chunk
-        except UnicodeDecodeError:
-            # A transport chunk can split a UTF-8 character. Forward it as-is
-            # rather than corrupting the bytes or aborting the committed stream.
-            yield chunk
-            continue
+        if isinstance(chunk, (bytes, bytearray)):
+            if b'"response"' not in chunk:
+                model_count = chunk.count(b'"model"')
+                if model_count == 0 or model_count == (
+                    chunk.count(exact_compact_b) + chunk.count(exact_spaced_b)
+                ):
+                    yield bytes(chunk) if isinstance(chunk, bytearray) else chunk
+                    continue
+            try:
+                text = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                # A transport chunk can split a UTF-8 character. Forward it as-is
+                # rather than corrupting the bytes or aborting the committed stream.
+                yield chunk
+                continue
+        else:
+            if '"response"' not in chunk:
+                model_count = chunk.count('"model"')
+                if model_count == 0 or model_count == (
+                    chunk.count(exact_compact) + chunk.count(exact_spaced)
+                ):
+                    yield chunk
+                    continue
+            text = chunk
         rewritten = []
+        changed = False
         for line in text.splitlines(keepends=True):
             raw = line[:-1] if line.endswith("\n") else line
             ended = line.endswith("\n")
@@ -479,16 +571,25 @@ async def _rewrite_stream_model_chunks(stream, original: str):
                 data = raw[5:]
                 if data.startswith(" "):
                     data = data[1:]
+                if '"response"' not in data:
+                    mc = data.count('"model"')
+                    if mc == 0 or mc == data.count(exact_compact) + data.count(exact_spaced):
+                        rewritten.append(line)
+                        continue
                 try:
                     parsed = json.loads(data)
                 except json.JSONDecodeError:
                     rewritten.append(line)
                     continue
                 parsed = _rewrite_json_model(parsed, original)
+                changed = True
                 new_line = "data: " + json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
                 rewritten.append(new_line + ("\n" if ended else ""))
             else:
                 rewritten.append(line)
+        if not changed:
+            yield bytes(chunk) if isinstance(chunk, bytearray) else chunk
+            continue
         out = "".join(rewritten)
         yield out.encode("utf-8") if isinstance(chunk, (bytes, bytearray)) else out
 
@@ -761,8 +862,12 @@ async def _replay_chunks(first, rest, account):
         yield chunk
 
 
-def account_queue(name: str | None = None, api_key_info: dict | None = None
-                  ) -> list[tuple[str, dict]]:
+def account_queue(
+    name: str | None = None,
+    api_key_info: dict | None = None,
+    *,
+    exempt: set[str] | None = None,
+) -> list[tuple[str, dict]]:
     """The routing queue: every account this request may spend, in order.
 
     Exactly the operator's four steps, and nowhere else:
@@ -790,7 +895,8 @@ def account_queue(name: str | None = None, api_key_info: dict | None = None
     order = _channel_order()
     rank = {channel: index for index, channel in enumerate(order)}
     prefix, base = _namespaced(name) if name else (None, "")
-    exempt = _quota_exempt_channels(base) if name else set()
+    if exempt is None:
+        exempt = _quota_exempt_channels(base) if name else set()
     key_channel = _key_channel(api_key_info) if api_key_info else None
     key_locked = (
         None
@@ -835,6 +941,9 @@ def account_queue(name: str | None = None, api_key_info: dict | None = None
     return rows
 
 
+_ACCOUNT_QUEUE = account_queue
+
+
 def _empty_stream_error(channel: str) -> dict:
     return {"error": {"message": "Upstream stream contained no output",
                       "type": "upstream_error", "code": "upstream_error", "channel": channel}}
@@ -857,8 +966,18 @@ def _clean_name(name) -> str:
     return name or "auto"
 
 
-async def _request_queue(name: str, api_key_info: dict | None) -> list[tuple[str, dict]]:
-    queue = account_queue(name, api_key_info)
+async def _request_queue(
+    name: str,
+    api_key_info: dict | None,
+    *,
+    exempt: set[str] | None = None,
+) -> list[tuple[str, dict]]:
+    def _build_queue() -> list[tuple[str, dict]]:
+        if exempt is not None and account_queue is _ACCOUNT_QUEUE:
+            return account_queue(name, api_key_info, exempt=exempt)
+        return account_queue(name, api_key_info)
+
+    queue = _build_queue()
     if queue:
         return queue
     # Preserve the old recovery path: when no active account can serve, give
@@ -876,7 +995,10 @@ async def _request_queue(name: str, api_key_info: dict | None) -> list[tuple[str
                 await provider.pick_account_with_fallback()
         except Exception:
             continue
-    return account_queue(name, api_key_info)
+    return _build_queue()
+
+
+_REQUEST_QUEUE = _request_queue
 
 
 async def chat_after_name(
@@ -901,8 +1023,13 @@ async def chat_after_name(
     _, base = _namespaced(name)
     # A provider picks its account lazily, inside the stream it returns, so the
     # 放行 exemption has to outlive this function rather than sit in a ``with``.
-    routing.note_quota_exempt(_quota_exempt_channels(base))
-    queue = await _request_queue(name, api_key_info)
+    exempt = _quota_exempt_channels(base)
+    routing.note_quota_exempt(exempt)
+    queue = await (
+        _request_queue(name, api_key_info, exempt=exempt)
+        if _request_queue is _REQUEST_QUEUE
+        else _request_queue(name, api_key_info)
+    )
     if not queue:
         return _no_account_error()
     if after_queue is not None:
@@ -1057,26 +1184,39 @@ async def responses_after_name(
     """Bridge Responses through the same per-account queue as Chat."""
     name = _clean_name(name)
     _, base = _namespaced(name)
-    routing.note_quota_exempt(_quota_exempt_channels(base))
-    queue = await _request_queue(name, api_key_info)
+    exempt = _quota_exempt_channels(base)
+    routing.note_quota_exempt(exempt)
+    queue = await (
+        _request_queue(name, api_key_info, exempt=exempt)
+        if _request_queue is _REQUEST_QUEUE
+        else _request_queue(name, api_key_info)
+    )
     if not queue:
         return _no_account_error()
     if after_queue is not None:
         await after_queue(queue)
-    canonical = copy.deepcopy(payload)
-    responses._maybe_dump("responses_request_raw", canonical)
+    responses._maybe_dump("responses_request_raw", payload)
 
     def make_chat_payload(channel: str, model: str) -> dict:
         provider = providers.get_provider(channel)
         resolved = provider.translate_model(model) if provider else model
-        rendered = responses.responses_to_chat(canonical, supports_images=supports_images(channel, resolved))
+        rendered = responses.responses_to_chat(payload, supports_images=supports_images(channel, resolved))
         rendered["model"] = resolved
+        trimmed = False
         if api_key_info and api_key_info.get("client_type") == "codex":
-            rendered = trim_codex_prompt(rendered, channel, resolved, estimate=_estimate_responses_chat_prompt)
+            out = trim_codex_prompt(rendered, channel, resolved, estimate=_estimate_responses_chat_prompt)
+            trimmed = out is not rendered
+            rendered = out
         responses._maybe_dump("responses_request_chat", rendered)
-        # Some converted fields (e.g. tool schemas) still reference the source.
-        return copy.deepcopy(rendered)
+        # responses_to_chat constructs fresh message containers, while some
+        # non-message fields (e.g. tool schemas, response_format) still
+        # reference payload; isolate only those mutable fields.
+        if not trimmed:
+            for key, value in rendered.items():
+                if key != "messages" and isinstance(value, (dict, list)):
+                    rendered[key] = copy.deepcopy(value)
+        return rendered
 
-    result = await _walk_account_queue(name, canonical, api_key_info, queue, payload_factory=make_chat_payload)
-    result = responses.map_chat_result(result, name, canonical)
+    result = await _walk_account_queue(name, payload, api_key_info, queue, payload_factory=make_chat_payload)
+    result = responses.map_chat_result(result, name, payload)
     return await echo_original(result, name)

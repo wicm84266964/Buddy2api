@@ -10,7 +10,7 @@ from typing import AsyncGenerator, NamedTuple
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import rate_limiter
 
@@ -937,7 +937,7 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
             chunks: list[dict] = []
             failure = None
             try:
-                async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=120.0) as client:
+                async with rate_limiter.account_slot(account), http_pool.async_client(timeout=120.0, client_cls=httpx.AsyncClient) as client:
                     async with client.stream("POST", url, headers=headers, content=packed) as response:
                         async for chunk in _read_sse(response, secrets):
                             chunks.append(chunk.item)
@@ -1041,7 +1041,7 @@ async def _stream(raw: str, request_id: str, upstream_model: str, api_key_info, 
         try:
             url, headers, packed = _packed_request(account, raw, upstream_model)
             try:
-                async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=None) as client:
+                async with rate_limiter.account_slot(account), http_pool.async_client(timeout=None, client_cls=httpx.AsyncClient) as client:
                     async with client.stream("POST", url, headers=headers, content=packed) as response:
                         async for item, inner, choice, has_output in _read_sse(response, secrets, streaming=True):
                             frame_usage = item.get("usage")
@@ -1135,7 +1135,7 @@ async def test_chat(account: dict, model: str = "qwork-advanced", prompt: str = 
     try:
         url, headers, packed = _packed_request(account, raw, upstream_model)
         chunks: list[dict] = []
-        async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=45.0) as client:
+        async with rate_limiter.account_slot(account), http_pool.async_client(timeout=45.0, client_cls=httpx.AsyncClient) as client:
             async with client.stream("POST", url, headers=headers, content=packed) as response:
                 failure = None
                 if response.status_code >= 400:

@@ -6,7 +6,6 @@ off with CB_GATEWAY_SANITIZE_FINGERPRINTS=off. A miss leaves the body unchanged.
 
 from __future__ import annotations
 
-import copy
 import math
 import os
 import re
@@ -113,8 +112,7 @@ def prepare(body: dict) -> dict:
     """Mutate a body that build_backend_body already owns."""
     messages = body.get("messages")
     if isinstance(messages, list):
-        copied = copy.deepcopy(messages)
-        repaired = _repair_tool_history(copied)
+        repaired = _repair_tool_history(messages)
         _backfill_reasoning(body.get("model"), repaired, body)
         if fingerprints_enabled():
             _sanitize_messages(repaired)
@@ -398,6 +396,9 @@ def _drop_orphan_tools(messages: list) -> list:
             call for call in calls
             if isinstance(call, dict) and str(call.get("id") or "") in paired
         ]
+        if len(surviving) == len(calls):
+            kept.append(message)
+            continue
         copied = dict(message)
         if surviving:
             copied["tool_calls"] = surviving
@@ -449,32 +450,64 @@ def _backfill_reasoning(model, messages: list, body: dict) -> None:
         return
     if not _thinking_on(body) and not _has_reasoning_trace(messages):
         return
-    for message in messages:
+    for index, message in enumerate(messages):
         if not isinstance(message, dict) or message.get("role") != "assistant":
             continue
         if "reasoning_content" in message:
             continue
         reasoning = message.get("reasoning")
-        message["reasoning_content"] = reasoning if isinstance(reasoning, str) else ""
+        copied = dict(message)
+        copied["reasoning_content"] = reasoning if isinstance(reasoning, str) else ""
+        messages[index] = copied
+
+
+def _sanitize_tool_calls(calls: list) -> list:
+    new_calls = None
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function")
+        if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+            old_args = function["arguments"]
+            new_args = _sanitize_text(old_args)
+            if new_args is not old_args:
+                if new_calls is None:
+                    new_calls = list(calls)
+                new_function = dict(function)
+                new_function["arguments"] = new_args
+                new_call = dict(call)
+                new_call["function"] = new_function
+                new_calls[index] = new_call
+    return calls if new_calls is None else new_calls
 
 
 def _sanitize_messages(messages: list) -> None:
-    for message in messages:
+    for index, message in enumerate(messages):
         if not isinstance(message, dict):
             continue
+        updated = None
         if "content" in message:
-            message["content"] = _sanitize_content(message.get("content"))
-        if isinstance(message.get("reasoning_content"), str):
-            message["reasoning_content"] = _sanitize_text(message["reasoning_content"])
+            old_content = message.get("content")
+            new_content = _sanitize_content(old_content)
+            if new_content is not old_content:
+                updated = dict(message)
+                updated["content"] = new_content
+        reasoning = message.get("reasoning_content")
+        if isinstance(reasoning, str):
+            new_reasoning = _sanitize_text(reasoning)
+            if new_reasoning is not reasoning:
+                if updated is None:
+                    updated = dict(message)
+                updated["reasoning_content"] = new_reasoning
         calls = message.get("tool_calls")
-        if not isinstance(calls, list):
-            continue
-        for call in calls:
-            if not isinstance(call, dict):
-                continue
-            function = call.get("function")
-            if isinstance(function, dict) and isinstance(function.get("arguments"), str):
-                function["arguments"] = _sanitize_text(function["arguments"])
+        if isinstance(calls, list):
+            new_calls = _sanitize_tool_calls(calls)
+            if new_calls is not calls:
+                if updated is None:
+                    updated = dict(message)
+                updated["tool_calls"] = new_calls
+        if updated is not None:
+            messages[index] = updated
 
 
 def _sanitize_content(content):
@@ -482,33 +515,50 @@ def _sanitize_content(content):
         return _sanitize_text(content)
     if not isinstance(content, list):
         return content
-    for part in content:
+    new_content = None
+    for index, part in enumerate(content):
         if isinstance(part, dict) and isinstance(part.get("text"), str):
-            part["text"] = _sanitize_text(part["text"])
-    return content
+            old_text = part["text"]
+            new_text = _sanitize_text(old_text)
+            if new_text is not old_text:
+                if new_content is None:
+                    new_content = list(content)
+                new_part = dict(part)
+                new_part["text"] = new_text
+                new_content[index] = new_part
+    return content if new_content is None else new_content
 
 
 def _looks_marked(text: str) -> bool:
-    if any(needle in text for needle in _NEEDLES):
+    for needle in _NEEDLES:
+        if needle in text:
+            return True
+    lower = text.lower()
+    if "g-header:" in lower and _HEADER_RE.search(text) is not None:
         return True
-    return _HEADER_RE.search(text) is not None or _DS_IDENTITY_RE.search(text) is not None
+    if "harne" in lower and "deep" in lower and _DS_IDENTITY_RE.search(text) is not None:
+        return True
+    return False
 
 
 def _sanitize_text(text: str) -> str:
     if not text or not _looks_marked(text):
         return text
+    out = text
     for old, new in _REWRITES:
-        text = text.replace(old, new)
+        if old in out:
+            out = out.replace(old, new)
     # The DeepSeek Harness identity mark (the literal agent persona string used
     # by this project and by DeepSeek-authored client prompts) trips upstream's
     # channel check at 11128. Strip it case-insensitively and regardless of a
     # trailing period, but only in an agent-identity framing — a bare mention of
     # the DeepSeek Harness model elsewhere in the conversation is left alone.
-    text = _DS_IDENTITY_RE.sub("the AI assistant", text)
-    text = _HEADER_RE.sub("", text)
-    if "cc_" in text.lower():
+    out = _DS_IDENTITY_RE.sub("the AI assistant", out)
+    out = _HEADER_RE.sub("", out)
+    if "cc_" in out.lower():
         previous = None
-        while previous != text:
-            previous = text
-            text = _KV_RE.sub("", text)
-    return text.strip()
+        while previous != out:
+            previous = out
+            out = _KV_RE.sub("", out)
+    out = out.strip()
+    return text if out == text else out

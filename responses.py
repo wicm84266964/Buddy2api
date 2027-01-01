@@ -658,46 +658,53 @@ async def _iter_chat_sse_data(
     chat_stream: AsyncGenerator[bytes | bytearray | str, None],
 ) -> AsyncGenerator[str, None]:
     """Yield complete SSE data events from HTTP byte chunks or text SSE frames."""
-    buffer = b""
+    buffer = bytearray()
+    pos = 0
     data_lines: list[bytes] = []
     event_bytes = 0
     max_event_bytes = 8 * 1024 * 1024
 
     def take_line(*, final: bool = False) -> Optional[bytes]:
-        nonlocal buffer
-        for index, value in enumerate(buffer):
-            if value == 0x0A:
-                line = buffer[:index]
-                buffer = buffer[index + 1:]
-                return line[:-1] if line.endswith(b"\r") else line
-            if value == 0x0D:
-                if index + 1 == len(buffer) and not final:
-                    return None
-                end = index + 2 if buffer[index + 1:index + 2] == b"\n" else index + 1
-                line = buffer[:index]
-                buffer = buffer[end:]
+        nonlocal pos
+        n = len(buffer)
+        if pos >= n:
+            return None
+        lf = buffer.find(b"\n", pos)
+        if lf != -1:
+            cr = buffer.find(b"\r", pos, lf)
+            if cr != -1:
+                line = bytes(buffer[pos:cr])
+                pos = lf + 1 if cr + 1 == lf else cr + 1
                 return line
-        if final and buffer:
-            line = buffer
-            buffer = b""
+            line = bytes(buffer[pos:lf])
+            pos = lf + 1
+            return line
+        cr = buffer.find(b"\r", pos)
+        if cr != -1:
+            if cr + 1 == n and not final:
+                return None
+            line = bytes(buffer[pos:cr])
+            pos = cr + 1
+            return line
+        if final:
+            line = bytes(buffer[pos:])
+            pos = n
             return line
         return None
 
     def consume_line(line: bytes) -> Optional[str]:
-        nonlocal data_lines, event_bytes
+        nonlocal event_bytes
         if len(line) > max_event_bytes:
             raise ValueError("upstream SSE line exceeds the size limit")
         if not line:
             if not data_lines:
                 return None
-            data = b"\n".join(data_lines)
-            data_lines = []
+            data = data_lines[0] if len(data_lines) == 1 else b"\n".join(data_lines)
+            data_lines.clear()
             event_bytes = 0
             return data.decode("utf-8")
         if line.startswith(b"data:"):
-            data = line[5:]
-            if data.startswith(b" "):
-                data = data[1:]
+            data = line[6:] if len(line) > 5 and line[5] == 0x20 else line[5:]
             event_bytes += len(data) + 1
             if event_bytes > max_event_bytes:
                 raise ValueError("upstream SSE event exceeds the size limit")
@@ -711,17 +718,49 @@ async def _iter_chat_sse_data(
             chunk = chunk.encode("utf-8")
         if not isinstance(chunk, (bytes, bytearray)):
             raise TypeError("upstream stream chunks must be bytes")
-        buffer += bytes(chunk)
-        if len(buffer) > max_event_bytes and b"\n" not in buffer and b"\r" not in buffer:
-            raise ValueError("upstream SSE line exceeds the size limit")
+        buffer.extend(chunk)
 
-        while True:
-            line = take_line()
-            if line is None:
-                break
-            data = consume_line(line)
-            if data is not None:
-                yield data
+        if buffer.find(b"\r", pos) == -1:
+            while True:
+                lf = buffer.find(b"\n", pos)
+                if lf == -1:
+                    break
+                if lf - pos > max_event_bytes:
+                    raise ValueError("upstream SSE line exceeds the size limit")
+                if lf == pos:
+                    if data_lines:
+                        data = data_lines[0] if len(data_lines) == 1 else b"\n".join(data_lines)
+                        data_lines.clear()
+                        event_bytes = 0
+                        pos = lf + 1
+                        yield data.decode("utf-8")
+                        continue
+                elif buffer.startswith(b"data:", pos, lf):
+                    start = pos + 6 if (pos + 5 < lf and buffer[pos + 5] == 0x20) else pos + 5
+                    event_bytes += (lf - start) + 1
+                    if event_bytes > max_event_bytes:
+                        raise ValueError("upstream SSE event exceeds the size limit")
+                    data_lines.append(bytes(buffer[start:lf]))
+                pos = lf + 1
+        else:
+            while True:
+                line = take_line()
+                if line is None:
+                    break
+                data = consume_line(line)
+                if data is not None:
+                    yield data
+
+        if pos:
+            if pos >= len(buffer):
+                buffer.clear()
+            else:
+                del buffer[:pos]
+            pos = 0
+        if len(buffer) > max_event_bytes and (
+            len(buffer) > max_event_bytes + 1 or not buffer.endswith(b"\r")
+        ):
+            raise ValueError("upstream SSE line exceeds the size limit")
 
     while True:
         line = take_line(final=True)
@@ -730,6 +769,9 @@ async def _iter_chat_sse_data(
         data = consume_line(line)
         if data is not None:
             yield data
+    if pos:
+        buffer.clear()
+        pos = 0
     if data_lines:
         yield b"\n".join(data_lines).decode("utf-8")
 
@@ -777,7 +819,51 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
     def response_usage() -> dict:
         return _responses_usage(usage)
 
+    def state_text(state: dict) -> str:
+        cached = state["text_cache"]
+        if cached is None:
+            parts = state["text_parts"]
+            cached = "".join(parts)
+            if len(parts) > 1:
+                parts[:] = [cached]
+            state["text_cache"] = cached
+        return cached
+
+    def state_arguments(state: dict) -> str:
+        cached = state["arguments_cache"]
+        if cached is None:
+            parts = state["arguments_parts"]
+            cached = "".join(parts)
+            if len(parts) > 1:
+                parts[:] = [cached]
+            state["arguments_cache"] = cached
+        return cached
+
+    def materialize_item(state: dict) -> None:
+        item = state["item"]
+        kind = state["kind"]
+        if kind == "reasoning":
+            if state["text_parts"]:
+                item["summary"] = [{
+                    "type": "summary_text",
+                    "text": state_text(state),
+                }]
+        elif kind == "text":
+            if state["text_parts"]:
+                item["content"] = [{
+                    "type": "output_text",
+                    "text": state_text(state),
+                    "annotations": [],
+                    "logprobs": [],
+                }]
+        elif kind == "tool":
+            if state["arguments_parts"]:
+                item["arguments"] = state_arguments(state)
+
     def response_snapshot(status: str, **extra) -> dict:
+        for state in item_states:
+            if not state.get("closed"):
+                materialize_item(state)
         snapshot = {
             "id": resp_id,
             "object": "response",
@@ -798,21 +884,23 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
     def close_item(state: dict, status: str) -> list[str]:
         if state.get("closed"):
             return []
+        materialize_item(state)
         item = state["item"]
         output_index = state["output_index"]
         item["status"] = status
         events = []
         if state["kind"] == "reasoning":
+            text = state_text(state)
             item["summary"] = [{
                 "type": "summary_text",
-                "text": state["text"],
+                "text": text,
             }]
             events.append(event(
                 "response.reasoning_summary_text.done",
                 item_id=item["id"],
                 output_index=output_index,
                 summary_index=0,
-                text=state["text"],
+                text=text,
             ))
             events.append(event(
                 "response.reasoning_summary_part.done",
@@ -821,16 +909,17 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                 summary_index=0,
                 part={
                     "type": "summary_text",
-                    "text": state["text"],
+                    "text": text,
                 },
             ))
         elif state["kind"] == "text":
+            text = state_text(state)
             events.append(event(
                 "response.output_text.done",
                 item_id=item["id"],
                 output_index=output_index,
                 content_index=0,
-                text=state["text"],
+                text=text,
                 logprobs=[],
             ))
             events.append(event(
@@ -840,7 +929,7 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                 content_index=0,
                 part={
                     "type": "output_text",
-                    "text": state["text"],
+                    "text": text,
                     "annotations": [],
                     "logprobs": [],
                 },
@@ -850,7 +939,7 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                 "response.function_call_arguments.done",
                 item_id=item["id"],
                 output_index=output_index,
-                arguments=state["arguments"],
+                arguments=state_arguments(state),
             ))
         events.append(event(
             "response.output_item.done",
@@ -953,7 +1042,9 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                             "kind": "reasoning",
                             "item": item,
                             "output_index": output_index,
-                            "text": "",
+                            "text_parts": [],
+                            "text_len": 0,
+                            "text_cache": None,
                             "closed": False,
                         }
                         reasoning_states[choice_index] = state
@@ -970,11 +1061,9 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                             summary_index=0,
                             part={"type": "summary_text", "text": ""},
                         )
-                    state["text"] += reasoning_delta
-                    state["item"]["summary"] = [{
-                        "type": "summary_text",
-                        "text": state["text"],
-                    }]
+                    state["text_parts"].append(reasoning_delta)
+                    state["text_len"] += len(reasoning_delta)
+                    state["text_cache"] = None
                     yield event(
                         "response.reasoning_summary_text.delta",
                         item_id=state["item"]["id"],
@@ -987,7 +1076,13 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                 if reasoning_delta and text == reasoning_delta:
                     text = ""
                 reasoning_state = reasoning_states.get(choice_index)
-                if text and reasoning_state and text == reasoning_state["text"]:
+                if (
+                    text
+                    and reasoning_state
+                    and isinstance(text, str)
+                    and len(text) == reasoning_state["text_len"]
+                    and text == state_text(reasoning_state)
+                ):
                     text = ""
                 if text:
                     if not isinstance(text, str):
@@ -1012,7 +1107,8 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                             "kind": "text",
                             "item": item,
                             "output_index": output_index,
-                            "text": "",
+                            "text_parts": [],
+                            "text_cache": None,
                             "closed": False,
                         }
                         text_states[choice_index] = state
@@ -1034,13 +1130,8 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                                 "logprobs": [],
                             },
                         )
-                    state["text"] += text
-                    state["item"]["content"] = [{
-                        "type": "output_text",
-                        "text": state["text"],
-                        "annotations": [],
-                        "logprobs": [],
-                    }]
+                    state["text_parts"].append(text)
+                    state["text_cache"] = None
                     yield event(
                         "response.output_text.delta",
                         item_id=state["item"]["id"],
@@ -1086,7 +1177,8 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                             "kind": "tool",
                             "item": item,
                             "output_index": output_index,
-                            "arguments": "",
+                            "arguments_parts": [],
+                            "arguments_cache": None,
                             "closed": False,
                         }
                         tool_states[key] = state
@@ -1110,8 +1202,8 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
                         args = fn["arguments"]
                         if not isinstance(args, str):
                             args = json.dumps(args, ensure_ascii=False)
-                        state["arguments"] += args
-                        state["item"]["arguments"] = state["arguments"]
+                        state["arguments_parts"].append(args)
+                        state["arguments_cache"] = None
                         yield event(
                             "response.function_call_arguments.delta",
                             item_id=state["item"]["id"],
@@ -1170,7 +1262,7 @@ async def _chat_stream_to_responses_stream(data_stream, model, resp_payload):
             if state.get("closed"):
                 continue
             try:
-                parsed_arguments = json.loads(state["arguments"])
+                parsed_arguments = json.loads(state_arguments(state))
             except (json.JSONDecodeError, TypeError):
                 parsed_arguments = None
             if not state["item"]["name"] or not isinstance(parsed_arguments, dict):

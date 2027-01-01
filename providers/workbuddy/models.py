@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import auth_manager
 from model_capacity import capacity_fields
@@ -80,7 +80,7 @@ async def fetch_supplier_models(account: dict) -> list[dict]:
     headers.pop("Content-Type", None)
     headers["Accept"] = "application/json"
     url = f"{auth_manager.backend_url(account)}{MODELS_PATH}"
-    async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=30.0) as client:
+    async with http_pool.async_client(timeout=30.0, client_cls=httpx.AsyncClient) as client:
         response = await client.get(url, headers=headers)
     if response.status_code >= 400:
         raise WorkBuddyModelsError(f"models HTTP {response.status_code}")

@@ -97,7 +97,18 @@ async def _lifespan(_app):
             pass
         yield
     finally:
-        await control_plane.stop_keepalive()
+        try:
+            await control_plane.stop_keepalive()
+        finally:
+            try:
+                import http_pool
+
+                await http_pool.close_all()
+            except Exception:
+                pass
+            close_db = getattr(db, "close_cached_connections", None)
+            if callable(close_db):
+                close_db()
 
 
 # The CLI configures logging before importing server:app; main() configures
@@ -263,8 +274,7 @@ def _check_client_auth(
     consume_quota: bool = True,
 ):
     """Validate a client API key and atomically reserve its daily quota."""
-    keys = db.list_api_keys()
-    if not keys:
+    if not db.has_api_keys():
         if ALLOW_UNAUTHENTICATED_API:
             return None
         raise HTTPException(
