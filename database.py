@@ -43,11 +43,17 @@ _api_keys_by_hash_cache: dict[str, dict | None] = {}
 _has_api_keys_cache: bool | None = None
 
 
+_DEFAULT_LOG_RETENTION_DAYS = 30
+_DEFAULT_LOG_MAX_ROWS = 10000
+_log_writes_since_prune: int = 0
+
+
 def invalidate_cache() -> None:
     """Clear all in-memory read caches."""
-    global _accounts_all_cache, _accounts_by_id_cache, _has_api_keys_cache, _cache_gen
+    global _accounts_all_cache, _accounts_by_id_cache, _has_api_keys_cache, _cache_gen, _log_writes_since_prune
     with _cache_lock:
         _cache_gen += 1
+        _log_writes_since_prune = 0
         _settings_cache.clear()
         _accounts_all_cache = None
         _accounts_by_id_cache = None
@@ -609,9 +615,10 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_automation_events_created ON automation_events(created_at)"
         )
         _prune_automation_events(conn)
-        _prune_logs(conn)
+        pruned_logs = _prune_logs(conn)
         conn.execute("PRAGMA optimize")
         conn.commit()
+        _incremental_vacuum_if_needed(conn, pruned_logs)
         conn.close()
         invalidate_cache()
 
@@ -876,15 +883,77 @@ def _migrate_daily_usage(conn: sqlite3.Connection):
     )
 
 
-def _prune_logs(conn: sqlite3.Connection):
+def _log_retention_days(retention_days: int | None = None) -> int:
+    if retention_days is None:
+        try:
+            retention_days = int(
+                os.environ.get("CB_GATEWAY_LOG_RETENTION_DAYS", str(_DEFAULT_LOG_RETENTION_DAYS))
+            )
+        except ValueError:
+            retention_days = _DEFAULT_LOG_RETENTION_DAYS
+    return max(1, int(retention_days))
+
+
+def _log_max_rows(max_rows: int | None = None) -> int:
+    if max_rows is None:
+        try:
+            max_rows = int(
+                os.environ.get("CB_GATEWAY_LOG_MAX_ROWS", str(_DEFAULT_LOG_MAX_ROWS))
+            )
+        except ValueError:
+            max_rows = _DEFAULT_LOG_MAX_ROWS
+    return max(0, int(max_rows))
+
+
+def _trim_excess_logs(conn: sqlite3.Connection, max_rows: int) -> int:
+    if max_rows <= 0:
+        return 0
+    row = conn.execute(
+        "SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET ?",
+        (max_rows - 1,),
+    ).fetchone()
+    if row is None:
+        return 0
+    cursor = conn.execute("DELETE FROM logs WHERE id < ?", (row[0],))
+    return max(0, cursor.rowcount)
+
+
+def _maybe_trim_logs_on_write(conn: sqlite3.Connection) -> int:
+    global _log_writes_since_prune
+    cap = _log_max_rows()
+    if cap <= 0:
+        return 0
+    _log_writes_since_prune += 1
+    stride = 1 if cap <= 200 else 100
+    if _log_writes_since_prune < stride:
+        return 0
+    _log_writes_since_prune = 0
+    return _trim_excess_logs(conn, cap)
+
+
+def _incremental_vacuum_if_needed(conn: sqlite3.Connection, removed: int) -> None:
+    if removed <= 0:
+        return
     try:
-        retention_days = max(1, int(os.environ.get("CB_GATEWAY_LOG_RETENTION_DAYS", "90")))
-    except ValueError:
-        retention_days = 90
-    cutoff_ts = int(time.time()) - retention_days * 86400
-    cutoff_date = (date.today() - timedelta(days=retention_days)).isoformat()
-    conn.execute("DELETE FROM logs WHERE created_at < ?", (cutoff_ts,))
+        conn.execute("PRAGMA incremental_vacuum(256)").fetchall()
+    except sqlite3.OperationalError:
+        pass
+
+
+def _prune_logs(
+    conn: sqlite3.Connection,
+    retention_days: int | None = None,
+    max_rows: int | None = None,
+) -> int:
+    days = _log_retention_days(retention_days)
+    cap = _log_max_rows(max_rows)
+    cutoff_ts = int(time.time()) - days * 86400
+    cutoff_date = (date.today() - timedelta(days=days)).isoformat()
+    c1 = conn.execute("DELETE FROM logs WHERE created_at < ?", (cutoff_ts,))
     conn.execute("DELETE FROM api_key_daily_usage WHERE usage_date < ?", (cutoff_date,))
+    removed = max(0, c1.rowcount)
+    removed += _trim_excess_logs(conn, cap)
+    return removed
 
 
 # ============================================================
@@ -1651,7 +1720,9 @@ def add_log(data: dict):
                 data.get("provider") or "workbuddy",
                 _resolved_of(data), now,
             ))
+            trimmed = _maybe_trim_logs_on_write(conn)
             conn.commit()
+            _incremental_vacuum_if_needed(conn, trimmed)
 
 
 def record_request(data: dict):
@@ -1706,7 +1777,9 @@ def record_request(data: dict):
                     """,
                     (data.get("total_tokens", 0), now, data["api_key_id"]),
                 )
+            trimmed = _maybe_trim_logs_on_write(conn)
             conn.commit()
+            _incremental_vacuum_if_needed(conn, trimmed)
         if data.get("account_id") and data.get("increment_usage", True):
             _update_account_usage_cache(
                 data["account_id"], data.get("total_tokens", 0), data.get("credit") or 0, now
@@ -1718,22 +1791,17 @@ def record_request(data: dict):
     note_record(data)
 
 
-def prune_logs(retention_days: int | None = None) -> int:
-    """Delete expired request logs and return the number of removed rows."""
-    if retention_days is None:
-        try:
-            retention_days = int(os.environ.get("CB_GATEWAY_LOG_RETENTION_DAYS", "90"))
-        except ValueError:
-            retention_days = 90
-    retention_days = max(1, retention_days)
-    cutoff_ts = int(time.time()) - retention_days * 86400
-    cutoff_date = (date.today() - timedelta(days=retention_days)).isoformat()
+def prune_logs(
+    retention_days: int | None = None,
+    max_rows: int | None = None,
+) -> int:
+    """Delete expired or excess request logs and return the number of removed rows."""
     with _lock:
         with _borrowed_conn() as conn:
-            cursor = conn.execute("DELETE FROM logs WHERE created_at < ?", (cutoff_ts,))
-            conn.execute("DELETE FROM api_key_daily_usage WHERE usage_date < ?", (cutoff_date,))
+            removed = _prune_logs(conn, retention_days=retention_days, max_rows=max_rows)
             conn.commit()
-            return max(0, cursor.rowcount)
+            _incremental_vacuum_if_needed(conn, removed)
+            return removed
 
 
 def _prune_automation_events(conn: sqlite3.Connection) -> None:

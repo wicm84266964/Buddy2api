@@ -1053,3 +1053,85 @@ def test_failure_log_middleware_prefilter_skips_clean_sse_and_catches_split_erro
     assert loads_calls == 1
     assert len(logged) == 1
     assert "resp fail" in logged[0]["error_msg"]
+
+
+def test_log_retention_defaults_and_max_rows_pruning(isolated_db, monkeypatch):
+    monkeypatch.delenv("CB_GATEWAY_LOG_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("CB_GATEWAY_LOG_MAX_ROWS", raising=False)
+    assert db._log_retention_days() == 30
+    assert db._log_max_rows() == 10000
+
+    # Invalid env values fall back safely; 0 disables row cap.
+    monkeypatch.setenv("CB_GATEWAY_LOG_RETENTION_DAYS", "bad")
+    monkeypatch.setenv("CB_GATEWAY_LOG_MAX_ROWS", "bad")
+    assert db._log_retention_days() == 30
+    assert db._log_max_rows() == 10000
+    monkeypatch.setenv("CB_GATEWAY_LOG_MAX_ROWS", "0")
+    assert db._log_max_rows() == 0
+
+    aid = db.add_account({
+        "uid": "u-log-cap",
+        "email": "logcap@example.com",
+        "access_token": "tok",
+        "refresh_token": "ref",
+        "provider": "workbuddy",
+        "status": "active",
+    })
+    kid = db.add_api_key("sk-log-cap-0001", "log-cap-key")
+
+    # Online trimming with small cap via record_request & add_log preserves account/key totals.
+    monkeypatch.setenv("CB_GATEWAY_LOG_MAX_ROWS", "5")
+    for i in range(8):
+        db.record_request({
+            "api_key_id": kid,
+            "api_key_name": "log-cap-key",
+            "account_id": aid,
+            "account_name": "acc",
+            "model": f"m-{i}",
+            "total_tokens": 10,
+            "credit": 1.0,
+            "status_code": 200,
+            "finish_reason": "stop",
+            "duration_ms": 12,
+        })
+    rows = db.list_logs(limit=20)
+    assert len(rows) == 5
+    assert [r["model"] for r in rows] == ["m-7", "m-6", "m-5", "m-4", "m-3"]
+    # Cumulative account/key counters remain untouched by log pruning.
+    assert db.get_account(aid)["total_requests"] == 8
+    assert db.get_account(aid)["total_tokens"] == 80
+    assert db.get_api_key_by_key("sk-log-cap-0001")["total_requests"] == 8
+
+    # add_log also trims online.
+    db.add_log({"model": "m-add", "status_code": 200})
+    rows = db.list_logs(limit=20)
+    assert len(rows) == 5
+    assert rows[0]["model"] == "m-add"
+
+    # Age-based + row-based prune_logs and startup init_db enforcement.
+    old_ts = int(time.time()) - 31 * 86400
+    with db.get_conn() as conn:
+        conn.execute("UPDATE logs SET created_at = ? WHERE id = ?", (old_ts, rows[-1]["id"]))
+        conn.commit()
+    removed = db.prune_logs(retention_days=30, max_rows=3)
+    assert removed == 2  # 1 expired (>30d) + 1 excess to reach 3 rows
+    assert len(db.list_logs(limit=20)) == 3
+
+    # Amortized trimming for larger caps (> 200) triggers every 100 writes.
+    monkeypatch.setenv("CB_GATEWAY_LOG_MAX_ROWS", "250")
+    db.invalidate_cache()
+    for i in range(310):
+        db.add_log({"model": f"bulk-{i}", "status_code": 200})
+    with db.get_conn() as conn:
+        count_after_bulk = conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
+    assert 250 <= count_after_bulk < 350
+    removed_exact = db.prune_logs()
+    assert removed_exact == count_after_bulk - 250
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0] == 250
+
+    # Startup init_db enforces cap on pre-existing excess rows.
+    monkeypatch.setenv("CB_GATEWAY_LOG_MAX_ROWS", "120")
+    db.init_db()
+    with db.get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM logs").fetchone()[0] == 120

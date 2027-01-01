@@ -334,7 +334,8 @@ QwenWork、TraeWork、Loomy、小浣熊各用自己那把 Key，不要混用。�
 | `CB_GATEWAY_ADMIN_TOKEN` | 固定管理 Token |
 | `CB_GATEWAY_DB_PATH` | 数据库路径 |
 | `CB_GATEWAY_MASTER_KEY` | 跨系统搬数据库时的加密主密钥 |
-| `CB_GATEWAY_LOG_RETENTION_DAYS` | 日志保留天数，默认 `90` |
+| `CB_GATEWAY_LOG_RETENTION_DAYS` | 日志保留天数，默认 `30` |
+| `CB_GATEWAY_LOG_MAX_ROWS` | 日志最大保留条数，默认 `10000`（设为 `0` 关闭条数上限） |
 | `CB_GATEWAY_USER_AGENT` | 只影响 WorkBuddy 出站头，默认 `CLI/2.109.2 CodeBuddy/2.109.2` |
 
 ## 数据和安全
