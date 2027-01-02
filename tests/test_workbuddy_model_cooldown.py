@@ -417,3 +417,35 @@ def test_model_cooldown_entered_while_waiting_for_account_slot(upstream, monkeyp
         assert calls == [(1, HY), (1, DS), (1, HY)]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("wire", ["http", "sse", "bare_sse"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("msg", [
+    "您的使用量已超出频率限制，将在 2027-01-02 08:00:00 UTC+8 重置，您也可以切换其他模型继续使用。",
+    "Rate limit exceeded, resets at 2027-01-02 08:00:00 UTC+8. You can switch to another model to continue.",
+], ids=["zh", "en"])
+def test_code_6004_switch_model_message_uses_model_cooldown(upstream, monkeypatch, wire, stream, msg):
+    monkeypatch.setenv("BUDDY_CROSS_CHANNEL_FAILOVER", "0")
+    # 2027-01-01 16:00:00 UTC+8 -> reset at 2027-01-02 08:00:00 UTC+8 is 57600s away
+    monkeypatch.setattr(workbuddy_outbound, "time", SimpleNamespace(time=lambda: 1798790400.0))
+    chat, _, calls, _, _, _, config = upstream
+    reply_6004 = {"code": 6004, "msg": msg, "requestId": "req-6004-model"}
+    config.update(reply=reply_6004, wire=wire, retry_after="0", limited_model=DS)
+
+    async def scenario():
+        status, detail = await chat(DS, stream=stream)
+        assert status == 429
+        assert detail.get("code") == 6004
+        assert not auth_manager.account_is_cooling_down(1)
+        assert auth_manager.model_cooldowns("workbuddy", DS) == {1: 57600.0}
+        assert auth_manager.model_cooldowns("workbuddy", HY) == {}
+        # Switching to another model on the same account succeeds immediately.
+        assert (await chat(HY, stream=stream))[0] == 200
+        assert calls == [(1, DS), (1, HY)]
+        # Subsequent DS request returns local 429 model_cooldown without hitting upstream.
+        status2, detail2 = await chat(DS, stream=stream)
+        assert (status2, detail2["error"]["code"]) == (429, "model_cooldown")
+        assert calls == [(1, DS), (1, HY)]
+
+    asyncio.run(scenario())
