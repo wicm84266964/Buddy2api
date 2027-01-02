@@ -156,16 +156,31 @@ def account_rule(status: int, detail) -> tuple[str, int, dict, str] | None:
     return None
 
 
+_MODEL_SWITCH_HINTS = (
+    "切换其他模型",
+    "切换其它模型",
+    "更换其他模型",
+    "switch to another model",
+    "switch to other models",
+    "try another model",
+)
+
+
 def is_model_rate_limit(status: int, detail) -> bool:
-    """Only the known WorkBuddy model-provider rejection narrows a 429."""
+    """Only known WorkBuddy model-scoped rejections narrow a 429."""
     return status == 429 and has_model_rate_limit_signature(detail)
 
 
 def has_model_rate_limit_signature(detail) -> bool:
     code, text = _primary_code(detail)
-    return code == 11140 and text.strip().rstrip(".").casefold() == (
-        "the model provider is rate-limiting requests"
-    )
+    normalized = text.strip().rstrip(".").casefold()
+    if code == 11140 and normalized == "the model provider is rate-limiting requests":
+        return True
+    if code == 6004:
+        haystack = (text or _detail_text(detail)).casefold()
+        if any(hint in haystack for hint in _MODEL_SWITCH_HINTS):
+            return True
+    return False
 
 
 def retry_after_seconds(value: str | None) -> float:
