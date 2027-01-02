@@ -8,7 +8,8 @@ Covers:
 - control_plane.py: daily prune_logs() scheduling and error retry in keepalive_loop.
 - http_pool.py: persistent client reuse, trust_env/proxy separation,
   per-request timeout proxy & overrides, cookie isolation, monkeypatch
-  compatibility, dynamic tls_context reload, close_all(), and server lifespan.
+  compatibility (including httpx.AsyncClient module-level/global mocks),
+  dynamic tls_context reload, close_all(), and server lifespan.
 - router.py: fast _estimate_text_tokens equivalence across Unicode boundaries,
   O(N) _trim_history equivalence (including tool-ID spans and Responses images),
   _quota_exempt_channels deduplication, _rewrite_stream_model_chunks fast
@@ -467,6 +468,78 @@ def test_http_pool_monkeypatch_and_custom_kwargs_fallback():
         "follow_redirects": True,
         "headers": {"X-Test": "1"},
     }
+
+def test_http_pool_respects_global_and_module_level_async_client_mocks(monkeypatch):
+    """Call sites pass httpx.AsyncClient; a monkeypatched class must win over the pool."""
+    recorded: list[dict] = []
+    closed: list[int] = []
+
+    class MockAsyncClient:
+        def __init__(self, **kwargs):
+            recorded.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            closed.append(1)
+            return False
+
+    async def scenario(client_cls):
+        async with http_pool.async_client(timeout=7.0, client_cls=client_cls) as c:
+            assert isinstance(c, MockAsyncClient)
+
+    # Simulate tests that patch httpx.AsyncClient globally, and callers that
+    # pass the patched symbol as client_cls via `from httpx import AsyncClient`.
+    monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
+    asyncio.run(scenario(httpx.AsyncClient))
+    assert recorded == [{"verify": tls_context.TLS_CONTEXT, "timeout": 7.0}]
+    assert closed == [1]
+    assert http_pool._pool == {}
+
+    # A patched module-level symbol in the call-site module is also honored.
+    recorded.clear()
+    closed.clear()
+    monkeypatch.setattr(proxy.httpx, "AsyncClient", MockAsyncClient)
+    asyncio.run(scenario(proxy.httpx.AsyncClient))
+    assert recorded == [{"verify": tls_context.TLS_CONTEXT, "timeout": 7.0}]
+    assert closed == [1]
+    assert http_pool._pool == {}
+
+
+def test_http_pool_mock_fallback_preserves_custom_kwargs():
+    """Mock fallback keeps trust_env/redirect/header options and always closes."""
+    recorded: list[dict] = []
+    closed: list[int] = []
+
+    class MockAsyncClient:
+        def __init__(self, **kwargs):
+            recorded.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            closed.append(1)
+            return False
+
+    async def scenario():
+        async with http_pool.async_client(
+            timeout=3.0, trust_env=False, client_cls=MockAsyncClient,
+            follow_redirects=True, headers={"X-Mock": "1"},
+        ) as c:
+            assert isinstance(c, MockAsyncClient)
+
+    asyncio.run(scenario())
+    assert recorded == [{
+        "verify": tls_context.TLS_CONTEXT_NO_ENV,
+        "timeout": 3.0,
+        "trust_env": False,
+        "follow_redirects": True,
+        "headers": {"X-Mock": "1"},
+    }]
+    assert closed == [1]
+    assert http_pool._pool == {}
 
 
 def test_server_lifespan_closes_pools_and_tolerates_stub_db(monkeypatch):
