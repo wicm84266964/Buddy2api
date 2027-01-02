@@ -10,7 +10,7 @@ from typing import AsyncGenerator
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import rate_limiter
 
@@ -234,7 +234,7 @@ async def chat_completions(payload: dict, api_key_info: dict | None) -> tuple:
         timeout = auth_manager.request_timeout(300)
         try:
             account = await _ready(account)
-            async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
+            async with rate_limiter.account_slot(account), http_pool.async_client(timeout=timeout, client_cls=httpx.AsyncClient) as client:
                 response = await _post_collected(client, account, raw, lambda status, detail: _log(
                     api_key_info, account, model_name, False, 0, 0, 0,
                     "retry", status, detail, t0, increment_usage=False,
@@ -314,7 +314,7 @@ async def _stream(body: dict, raw: str, api_key_info, model_name: str) -> AsyncG
         completed = False
         try:
             account = await _ready(account)
-            async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=None) as client:
+            async with rate_limiter.account_slot(account), http_pool.async_client(timeout=None, client_cls=httpx.AsyncClient) as client:
                 async with _open_stream(client, account, raw, lambda status, detail: _log(
                     api_key_info, account, model_name, True, 0, 0, 0,
                     "retry", status, detail, t0, increment_usage=False,
@@ -379,7 +379,7 @@ async def test_chat(account: dict, model: str = "auto", prompt: str = "ping") ->
     timeout = auth_manager.request_timeout(300)
     try:
         ready = await _ready(account)
-        async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
+        async with rate_limiter.account_slot(account), http_pool.async_client(timeout=timeout, client_cls=httpx.AsyncClient) as client:
             response = await client.post(
                 f"{MODEL_BASE}/chat/completions",
                 headers=model_headers(str(ready.get("access_token") or "")),

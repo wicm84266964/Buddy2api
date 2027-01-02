@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import auth_manager
 import fingerprint
@@ -202,7 +202,7 @@ async def _exchange(method: str, url: str, origin: str, bearer: str = "", *,
             headers["Authorization"] = f"Bearer {bearer}"
         body = b"{}" if method == "POST" else None
         with private_login_exchange():
-            async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=30) as client:
+            async with http_pool.async_client(timeout=30, client_cls=httpx.AsyncClient) as client:
                 response = await client.request(method, url, headers=headers, content=body)
                 status = response.status_code
         return status, _loads(response)

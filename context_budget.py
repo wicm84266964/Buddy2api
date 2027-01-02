@@ -7,6 +7,7 @@ rejects the context. The advertised catalog window is left unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 import sys
@@ -115,23 +116,48 @@ def looks_html(text: str) -> bool:
     return sample.startswith("<") or "<html" in sample or "<!doctype" in sample
 
 
-def is_context_rejection(status: int, detail, *, prompt_tokens: int) -> bool:
+def _resolve_prompt_tokens(prompt_tokens: int | Callable[[], int]) -> int:
+    return prompt_tokens() if callable(prompt_tokens) else prompt_tokens
+
+
+def _lazy_prompt_tokens(payload: dict) -> Callable[[], int]:
+    cached: int | None = None
+
+    def _get() -> int:
+        nonlocal cached
+        if cached is None:
+            import router
+
+            cached = router.estimate_prompt_tokens(payload)
+        return cached
+
+    return _get
+
+
+def is_context_rejection(
+    status: int,
+    detail,
+    *,
+    prompt_tokens: int | Callable[[], int],
+) -> bool:
+    error = detail.get("error") if isinstance(detail, dict) else None
+    if isinstance(error, dict) and error.get("status") in (429, 503, "429", "503"):
+        return False
+    if status in {401, 403, 429, 503}:
+        return False
     codes: set[str] = set()
     texts: list[str] = []
     _walk_codes(detail, codes)
     _texts(detail, texts)
     blob = "\n".join(texts)
     lowered = blob.lower()
-    error = detail.get("error") if isinstance(detail, dict) else None
-    if isinstance(error, dict) and error.get("status") in (429, 503, "429", "503"):
-        return False
-    if status in {401, 403, 429, 503} or codes & {"429", "503", "rate_limit_exceeded"}:
+    if codes & {"429", "503", "rate_limit_exceeded"}:
         return False
     if codes & _CONTEXT_CODES or any(word in lowered for word in _CONTEXT_WORDS):
         return True
-    if codes & _HUGE_BODY_CODES and prompt_tokens >= HUGE_PROMPT_TOKENS:
+    if codes & _HUGE_BODY_CODES and _resolve_prompt_tokens(prompt_tokens) >= HUGE_PROMPT_TOKENS:
         return True
-    if status == 502 and looks_html(blob) and prompt_tokens >= HUGE_PROMPT_TOKENS:
+    if status == 502 and looks_html(blob) and _resolve_prompt_tokens(prompt_tokens) >= HUGE_PROMPT_TOKENS:
         return True
     return False
 
@@ -327,18 +353,24 @@ def _chunk_has_content(text: str) -> bool:
 
 
 async def dispatch_with_context_policy(provider, channel: str, payload: dict, info: dict) -> tuple:
-    import router
-
     dispatch, pretrimmed = prepare_dispatch(channel, payload)
     # 复核用的额度必须与本渠道一致(原来写死用 loomy 的额度)
     budget = channel_input_budget(channel)
     if budget > 0 and still_over(dispatch, input_limit(payload, budget)):
         return readable_error(channel, kind="context", trimmed=True, status=400)
     result = await provider.chat_completions(dispatch, info)
-    return await _recover(provider, channel, dispatch, info, result, pretrimmed, router.estimate_prompt_tokens(dispatch))
+    return await _recover(provider, channel, dispatch, info, result, pretrimmed, _lazy_prompt_tokens(dispatch))
 
 
-async def _recover(provider, channel: str, payload: dict, info: dict, result: tuple, already_trimmed: bool, prompt_tokens: int) -> tuple:
+async def _recover(
+    provider,
+    channel: str,
+    payload: dict,
+    info: dict,
+    result: tuple,
+    already_trimmed: bool,
+    prompt_tokens: int | Callable[[], int],
+) -> tuple:
     if result[0] == "json" and isinstance(result[1], dict) and not result[1].get("choices"):
         if is_context_rejection(200, result[1], prompt_tokens=prompt_tokens):
             result = ("error", (400, result[1]))

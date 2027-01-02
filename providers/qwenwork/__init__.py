@@ -6,7 +6,7 @@ from typing import Optional
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import auth_manager
 import database as db
@@ -189,7 +189,7 @@ async def _account_context(account: dict):
     if access:
         headers["Authorization"] = f"Bearer {access}"
     url = f"{GATEWAY}{ACCOUNT_CONTEXT_PATH}?include=user,plan,quota"
-    async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=30.0) as client:
+    async with http_pool.async_client(timeout=30.0, client_cls=httpx.AsyncClient) as client:
         return await client.get(url, headers=headers)
 
 

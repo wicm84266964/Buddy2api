@@ -21,7 +21,7 @@ from typing import AsyncGenerator, Optional
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import rate_limiter
 
@@ -761,11 +761,18 @@ _MAX_SSE_PRELUDE_BYTES = 256 * 1024
 class _ChatStreamObserver:
     """Track completion state while Chat Completions SSE is normalized."""
 
-    def __init__(self, fallback_model: str, expected_choices: int = 1):
+    def __init__(
+        self,
+        fallback_model: str,
+        expected_choices: int = 1,
+        *,
+        collect_full_content: bool = True,
+    ):
         self.fallback_model = fallback_model
         if not isinstance(expected_choices, int) or isinstance(expected_choices, bool):
             expected_choices = 1
         self.expected_choice_indices = set(range(expected_choices if 1 <= expected_choices <= 128 else 1))
+        self.collect_full_content = collect_full_content
         self.seen_done = False
         self.saw_chat_chunk = False
         self.upstream_error = False
@@ -780,9 +787,13 @@ class _ChatStreamObserver:
         self.parser_error: str | None = None
         self.usage: dict = {}
         self.content_parts: list[str] = []
+        self.content_chars = 0
+        self.content_truncated = False
+        self.last_event_mutated = False
         self.metadata: dict = {}
 
     def observe_event(self, data: bytes) -> dict | None:
+        self.last_event_mutated = False
         if data.strip() == b"[DONE]":
             self.seen_done = True
             return None
@@ -824,6 +835,7 @@ class _ChatStreamObserver:
             self.parser_error = "The upstream SSE event was not a Chat Completions chunk."
             return None
 
+        mutated = False
         validated_choices: list[tuple[int, dict, str | None]] = []
         event_choice_indices: set[int] = set()
         for choice in choices:
@@ -848,6 +860,7 @@ class _ChatStreamObserver:
             if reason == "":
                 reason = None
                 choice["finish_reason"] = None
+                mutated = True
             elif reason is not None and not isinstance(reason, str):
                 self.parser_error = "The upstream Chat Completions choice had an invalid finish reason."
                 return None
@@ -883,6 +896,7 @@ class _ChatStreamObserver:
                     if call_id == "":
                         tool_delta.pop("id", None)
                         call_id = None
+                        mutated = True
                     if call_id is not None and not isinstance(call_id, str):
                         self.parser_error = "The upstream tool call stream had an invalid call id."
                         return None
@@ -890,6 +904,7 @@ class _ChatStreamObserver:
                     if call_type == "":
                         tool_delta.pop("type", None)
                         call_type = None
+                        mutated = True
                     if call_type is not None and call_type != "function":
                         self.parser_error = "The upstream tool call stream had an invalid call type."
                         return None
@@ -902,6 +917,7 @@ class _ChatStreamObserver:
                         if name == "":
                             function.pop("name", None)
                             name = None
+                            mutated = True
                         elif name is not None and not isinstance(name, str):
                             self.parser_error = "The upstream tool call stream had an invalid function name."
                             return None
@@ -918,8 +934,24 @@ class _ChatStreamObserver:
                 self.closed_choices.add(index)
             content = delta.get("content")
             if content:
-                self.content_parts.append(content)
                 self.content_choices.add(index)
+                if self.collect_full_content:
+                    self.content_parts.append(content)
+                elif not self.content_truncated:
+                    self.content_chars += len(content)
+                    if self.content_chars <= 300:
+                        self.content_parts.append(content)
+                    else:
+                        combined = "".join(self.content_parts) + content
+                        collapsed = " ".join(combined.split())
+                        if len(collapsed) > 240:
+                            self.content_truncated = True
+                            self.content_parts.clear()
+                        else:
+                            if collapsed and combined[-1].isspace():
+                                collapsed += " "
+                            self.content_parts = [collapsed] if collapsed else []
+                            self.content_chars = len(collapsed)
             if delta.get("reasoning_content"):
                 self.reasoning_choices.add(index)
             tool_deltas = delta.get("tool_calls")
@@ -931,7 +963,7 @@ class _ChatStreamObserver:
                 tool_index = tool_delta.get("index", position)
                 state = self.tool_calls.setdefault(
                     (index, tool_index),
-                    {"id": None, "name": None, "arguments": ""},
+                    {"id": None, "name": None, "arguments_parts": []},
                 )
                 call_id = tool_delta.get("id")
                 if call_id:
@@ -951,7 +983,9 @@ class _ChatStreamObserver:
                 arguments = function.get("arguments")
                 if arguments is None:
                     continue
-                state["arguments"] += arguments
+                if arguments:
+                    state["arguments_parts"].append(arguments)
+        self.last_event_mutated = mutated
         return obj
 
     def missing_finish_choices(self) -> list[int]:
@@ -995,7 +1029,7 @@ class _ChatStreamObserver:
                 if not state["id"] or not state["name"]:
                     return "The upstream tool call stream ended before the tool call was complete."
                 try:
-                    arguments = json.loads(state["arguments"])
+                    arguments = json.loads("".join(state["arguments_parts"]))
                 except (json.JSONDecodeError, RecursionError, TypeError):
                     return "The upstream tool call stream ended with incomplete JSON arguments."
                 if not isinstance(arguments, dict):
@@ -1036,25 +1070,61 @@ class _SSEEventDecoder:
 
     def __init__(self):
         self.parser_error: str | None = None
-        self._buffer = b""
+        self._buffer = bytearray()
+        self._pos = 0
         self._data_lines: list[bytes] = []
         self._event_bytes = 0
 
     def feed(self, chunk: bytes) -> list[bytes]:
         if self.parser_error:
             return []
-        self._buffer += chunk
+        buf = self._buffer
+        if chunk:
+            buf.extend(chunk)
         events: list[bytes] = []
-        while True:
-            line = self._take_line()
-            if line is None:
-                break
-            event = self._consume_line(line)
-            if event is not None:
-                events.append(event)
-            if self.parser_error:
-                break
-        if not self.parser_error and len(self._buffer) > _MAX_SSE_EVENT_BYTES:
+        pos = self._pos
+        if buf.find(b"\r", pos) == -1:
+            # Fast path for pure-LF streams (no CR anywhere in buffer): single-copy
+            # data extraction without per-line method calls or CR scans.
+            data_lines = self._data_lines
+            while True:
+                lf = buf.find(b"\n", pos)
+                if lf == -1:
+                    break
+                if lf - pos > _MAX_SSE_EVENT_BYTES:
+                    self._fail("The upstream SSE line exceeded the 8 MiB limit.")
+                    return events
+                if lf == pos:
+                    if data_lines:
+                        events.append(data_lines[0] if len(data_lines) == 1 else b"\n".join(data_lines))
+                        data_lines.clear()
+                        self._event_bytes = 0
+                elif buf.startswith(b"data:", pos, lf):
+                    start = pos + 6 if (pos + 5 < lf and buf[pos + 5] == 0x20) else pos + 5
+                    self._event_bytes += (lf - start) + 1
+                    if self._event_bytes > _MAX_SSE_EVENT_BYTES:
+                        self._fail("The upstream SSE event exceeded the 8 MiB limit.")
+                        return events
+                    data_lines.append(bytes(buf[start:lf]))
+                pos = lf + 1
+            self._pos = pos
+        else:
+            while True:
+                line = self._take_line()
+                if line is None:
+                    break
+                event = self._consume_line(line)
+                if event is not None:
+                    events.append(event)
+                if self.parser_error:
+                    break
+        if self._pos:
+            if self._pos >= len(buf):
+                buf.clear()
+            else:
+                del buf[:self._pos]
+            self._pos = 0
+        if not self.parser_error and len(buf) > _MAX_SSE_EVENT_BYTES:
             self._fail("The upstream SSE line exceeded the 8 MiB limit.")
         return events
 
@@ -1071,6 +1141,12 @@ class _SSEEventDecoder:
                 events.append(event)
             if self.parser_error:
                 return events
+        if self._pos:
+            if self._pos >= len(self._buffer):
+                self._buffer.clear()
+            else:
+                del self._buffer[:self._pos]
+            self._pos = 0
         if self._data_lines:
             events.append(b"\n".join(self._data_lines))
             self._data_lines = []
@@ -1078,21 +1154,31 @@ class _SSEEventDecoder:
         return events
 
     def _take_line(self, *, final: bool = False) -> bytes | None:
-        for index, value in enumerate(self._buffer):
-            if value == 0x0A:
-                line = self._buffer[:index]
-                self._buffer = self._buffer[index + 1:]
-                return line[:-1] if line.endswith(b"\r") else line
-            if value == 0x0D:
-                if index + 1 == len(self._buffer) and not final:
-                    return None
-                end = index + 2 if self._buffer[index + 1:index + 2] == b"\n" else index + 1
-                line = self._buffer[:index]
-                self._buffer = self._buffer[end:]
+        buf = self._buffer
+        pos = self._pos
+        n = len(buf)
+        if pos >= n:
+            return None
+        lf = buf.find(b"\n", pos)
+        if lf != -1:
+            cr = buf.find(b"\r", pos, lf)
+            if cr != -1:
+                line = bytes(buf[pos:cr])
+                self._pos = lf + 1 if cr + 1 == lf else cr + 1
                 return line
-        if final and self._buffer:
-            line = self._buffer
-            self._buffer = b""
+            line = bytes(buf[pos:lf])
+            self._pos = lf + 1
+            return line
+        cr = buf.find(b"\r", pos)
+        if cr != -1:
+            if cr + 1 == n and not final:
+                return None
+            line = bytes(buf[pos:cr])
+            self._pos = cr + 1
+            return line
+        if final:
+            line = bytes(buf[pos:])
+            self._pos = n
             return line
         return None
 
@@ -1103,15 +1189,13 @@ class _SSEEventDecoder:
         if not line:
             if not self._data_lines:
                 return None
-            event = b"\n".join(self._data_lines)
-            self._data_lines = []
+            event = self._data_lines[0] if len(self._data_lines) == 1 else b"\n".join(self._data_lines)
+            self._data_lines.clear()
             self._event_bytes = 0
             return event
         if not line.startswith(b"data:"):
             return None
-        data = line[5:]
-        if data.startswith(b" "):
-            data = data[1:]
+        data = line[6:] if len(line) > 5 and line[5] == 0x20 else line[5:]
         self._event_bytes += len(data) + 1
         if self._event_bytes > _MAX_SSE_EVENT_BYTES:
             self._fail("The upstream SSE event exceeded the 8 MiB limit.")
@@ -1121,7 +1205,8 @@ class _SSEEventDecoder:
 
     def _fail(self, message: str) -> None:
         self.parser_error = message
-        self._buffer = b""
+        self._buffer.clear()
+        self._pos = 0
         self._data_lines = []
         self._event_bytes = 0
 
@@ -1476,6 +1561,7 @@ async def _stream_upstream(
     """Stream upstream SSE with pre-output account failover and backoff."""
     from router import _has_stream_output
 
+    has_tool_loop = _request_has_tool_loop(body)
     tried_ids: set[int] = set()
     conversation_id = (
         api_key_info.get("_conversation_id") if isinstance(api_key_info, dict) else ""
@@ -1535,7 +1621,11 @@ async def _stream_upstream(
         url = f"{auth_manager.backend_url(account)}/v2/chat/completions"
         t0 = time.time()
         last_started = t0
-        observer = _ChatStreamObserver(body.get("model") or model_name, body.get("n", 1))
+        observer = _ChatStreamObserver(
+            body.get("model") or model_name,
+            body.get("n", 1),
+            collect_full_content=has_tool_loop,
+        )
         decoder = _SSEEventDecoder()
         output_started = False
         prelude: list[bytes] = []
@@ -1552,7 +1642,17 @@ async def _stream_upstream(
             obj = observer.observe_event(data)
             if obj is None:
                 return
-            encoded = _json_sse_event(obj)
+            if (
+                not observer.last_event_mutated
+                and data
+                and data[0] == 0x7B
+                and b"\n" not in data
+                and b"\r" not in data
+                and b"\x00" not in data
+            ):
+                encoded = b"data: " + data + b"\n\n"
+            else:
+                encoded = _json_sse_event(obj)
             if pending_terminal_events or _has_terminal_choice(obj):
                 # Keep the existing completion validation before exposing terminal frames.
                 pending_terminal_bytes += len(encoded)
@@ -1582,7 +1682,9 @@ async def _stream_upstream(
                 write=30,
                 pool=10,
             )
-            async with _model_slot(provider, account, body["model"]), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
+            async with _model_slot(provider, account, body["model"]), http_pool.async_client(
+                timeout=timeout, client_cls=httpx.AsyncClient
+            ) as client:
                 async with client.stream("POST", url, headers=headers, json=body) as response:
                     if response.status_code != 200:
                         raw_error = await response.aread()
@@ -1805,10 +1907,14 @@ async def _stream_upstream(
             })
         auth_manager.mark_account_success(account["id"])
 
-        full_text = "".join(observer.content_parts)
-        audit_blocked = _looks_like_audit_block(full_text)
+        full_text = "" if observer.content_truncated else "".join(observer.content_parts)
+        audit_blocked = False if observer.content_truncated else _looks_like_audit_block(full_text)
         finish_reason = next((reason for reason in observer.finish_reasons.values() if reason), None)
-        tool_stall = _is_tool_stall(body, finish_reason, bool(observer.tool_call_choices), full_text)
+        tool_stall = (
+            _is_tool_stall(body, finish_reason, bool(observer.tool_call_choices), full_text)
+            if has_tool_loop
+            else False
+        )
         log_finish = "content_filter" if audit_blocked else ("tool_stall" if tool_stall else (finish_reason or "stop"))
         log_error = (
             ("[audit blocked] " + full_text[:300]) if audit_blocked
@@ -1892,7 +1998,9 @@ async def _collect_stream(
         wire_model = None
 
     try:
-        async with _model_slot(channel, account, wire_model), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=auth_manager.request_timeout(300)) as c:
+        async with _model_slot(channel, account, wire_model), http_pool.async_client(
+            timeout=auth_manager.request_timeout(300), client_cls=httpx.AsyncClient
+        ) as c:
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     raw = await r.aread()
@@ -1940,14 +2048,14 @@ async def _collect_stream(
                             reasoning_parts.append(delta["reasoning_content"])
                         for tc in delta.get("tool_calls") or []:
                             idx = tc.get("index", 0)
-                            slot = tool_calls.setdefault(idx, {"id": None, "name": None, "arguments": ""})
+                            slot = tool_calls.setdefault(idx, {"id": None, "name": None, "arguments_parts": []})
                             if tc.get("id"):
                                 slot["id"] = tc["id"]
                             fn = tc.get("function") or {}
                             if fn.get("name"):
                                 slot["name"] = fn["name"]
                             if fn.get("arguments"):
-                                slot["arguments"] += fn["arguments"]
+                                slot["arguments_parts"].append(fn["arguments"])
     except _ModelCoolingDown as exc:
         return (_LOCAL_MODEL_COOLDOWN, (429, exc.detail))
     except httpx.HTTPError as e:
@@ -1970,7 +2078,7 @@ async def _collect_stream(
     if tool_calls:
         tcs = [
             {"id": v["id"], "type": "function",
-             "function": {"name": v["name"], "arguments": v["arguments"]}}
+             "function": {"name": v["name"], "arguments": "".join(v["arguments_parts"])}}
             for _, v in sorted(tool_calls.items())
         ]
         finish_reason = finish_reason or "tool_calls"

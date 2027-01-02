@@ -11,7 +11,7 @@ from typing import AsyncGenerator
 
 import httpx
 
-from tls_context import TLS_CONTEXT_NO_ENV
+import http_pool
 
 import rate_limiter
 
@@ -775,7 +775,7 @@ async def _stream(channel: str, raw: str, model: str, api_key_info, model_name, 
             output_started = False
             try:
                 url, headers, encoded = _signed_request(account, channel, raw)
-                async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT_NO_ENV, timeout=120.0, trust_env=False) as client:
+                async with rate_limiter.account_slot(account), http_pool.async_client(timeout=120.0, trust_env=False, client_cls=httpx.AsyncClient) as client:
                     async with client.stream("POST", url, headers=headers, content=encoded) as response:
                         if response.status_code in {401, 403} and not refreshed:
                             refreshed = True
@@ -916,7 +916,7 @@ async def test_chat(account: dict, model: str = "auto", prompt: str = "ping") ->
             access_token=access,
             machine_id=machine,
         )
-        async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT_NO_ENV, timeout=45.0, trust_env=False) as client:
+        async with rate_limiter.account_slot(account), http_pool.async_client(timeout=45.0, trust_env=False, client_cls=httpx.AsyncClient) as client:
             async with client.stream("POST", url, headers=headers, content=encoded) as response:
                 status = response.status_code
                 if status >= 400:

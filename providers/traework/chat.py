@@ -11,7 +11,7 @@ from typing import AsyncGenerator
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import rate_limiter
 
@@ -438,7 +438,7 @@ async def _turn(account: dict, prompt: str, model: str, timeout: float = 90.0) -
     headers = auth_headers(account)
     session_url = f"{AGENT_API}{SESSIONS_PATH}"
     sid = ""
-    async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT, timeout=timeout) as client:
+    async with rate_limiter.account_slot(account), http_pool.async_client(timeout=timeout, client_cls=httpx.AsyncClient) as client:
         created = await client.post(
             session_url,
             headers=headers,

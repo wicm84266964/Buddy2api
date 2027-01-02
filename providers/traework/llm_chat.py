@@ -11,7 +11,7 @@ from typing import AsyncIterator
 
 import httpx
 
-from tls_context import TLS_CONTEXT_NO_ENV
+import http_pool
 
 import rate_limiter
 
@@ -396,7 +396,7 @@ async def iter_llm_events(account: dict, payload: dict, model: str) -> AsyncIter
     body = build_llm_body(payload, model)
     url = f"{AGENT_API}{LLM_CHAT_PATH}"
     timeout = httpx.Timeout(30.0, read=180.0)
-    async with rate_limiter.account_slot(account), httpx.AsyncClient(verify=TLS_CONTEXT_NO_ENV, timeout=timeout, trust_env=False) as client:
+    async with rate_limiter.account_slot(account), http_pool.async_client(timeout=timeout, trust_env=False, client_cls=httpx.AsyncClient) as client:
         async with client.stream("POST", url, headers=llm_headers(account), json=body) as response:
             if response.status_code >= 400:
                 status = response.status_code

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 
 import database as db
 from providers.loomy.constants import CHANNEL_ID, MODEL_BASE
@@ -66,7 +66,7 @@ async def _points(account: dict) -> tuple[int, dict]:
     if not session:
         raise LoomyAuthError("Loomy account has no session")
     url = f"{MODEL_BASE}/points/records?record_type=all&page_no=1&page_size=1"
-    async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=20.0) as client:
+    async with http_pool.async_client(timeout=20.0, client_cls=httpx.AsyncClient) as client:
         response = await client.get(url, headers=model_headers(session, purpose="chat.message"))
     try:
         payload = response.json()

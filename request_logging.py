@@ -50,42 +50,60 @@ class FailureLogMiddleware:
         status = 200
         failure = ""
         is_sse = False
-        pending = b""
+        pending = bytearray()
         error_body = bytearray()
 
         async def observed_send(message):
-            nonlocal status, failure, is_sse, pending
+            nonlocal status, failure, is_sse
             if message["type"] == "http.response.start":
                 status = message["status"]
                 is_sse = any(k.lower() == b"content-type" and b"text/event-stream" in v
                              for k, v in message.get("headers", []))
             elif message["type"] == "http.response.body":
                 body = message.get("body", b"")
-                if status >= 400:
-                    error_body.extend(body[:max(0, 4096 - len(error_body))])
-                if is_sse:
-                    pending += body
-                    while b"\n" in pending:
-                        line, pending = pending.split(b"\n", 1)
-                        if not line.startswith(b"data:"):
-                            continue
-                        try:
-                            event = json.loads(line[5:])
-                        except (ValueError, UnicodeDecodeError):
-                            continue
-                        if not isinstance(event, dict):
-                            continue
-                        response = event.get("response")
-                        error = event.get("error")
-                        if isinstance(response, dict) and response.get("status") == "failed":
-                            error = response.get("error") or "response.failed"
-                        if event.get("type") == "error":
-                            error = error or event.get("message") or "stream error"
-                        if error:
-                            failure = json.dumps(error, ensure_ascii=False)[:1000]
-                    # Bound memory for malformed streams without line breaks.
-                    if len(pending) > 65536:
-                        pending = b""
+                if status >= 400 and body and len(error_body) < 4096:
+                    error_body.extend(body[:4096 - len(error_body)])
+                if is_sse and body:
+                    if (
+                        not pending
+                        and body.endswith(b"\n")
+                        and b"error" not in body
+                        and b"failed" not in body
+                    ):
+                        pass
+                    else:
+                        pending.extend(body)
+                        pos = 0
+                        while True:
+                            nl = pending.find(b"\n", pos)
+                            if nl == -1:
+                                break
+                            if pending.startswith(b"data:", pos, nl) and (
+                                pending.find(b"error", pos + 5, nl) != -1
+                                or pending.find(b"failed", pos + 5, nl) != -1
+                            ):
+                                try:
+                                    event = json.loads(pending[pos + 5:nl])
+                                except (ValueError, UnicodeDecodeError):
+                                    event = None
+                                if isinstance(event, dict):
+                                    response = event.get("response")
+                                    error = event.get("error")
+                                    if isinstance(response, dict) and response.get("status") == "failed":
+                                        error = response.get("error") or "response.failed"
+                                    if event.get("type") == "error":
+                                        error = error or event.get("message") or "stream error"
+                                    if error:
+                                        failure = json.dumps(error, ensure_ascii=False)[:1000]
+                            pos = nl + 1
+                        if pos:
+                            if pos >= len(pending):
+                                pending.clear()
+                            else:
+                                del pending[:pos]
+                        # Bound memory for malformed streams without line breaks.
+                        if len(pending) > 65536:
+                            pending.clear()
             await send(message)
 
         try:

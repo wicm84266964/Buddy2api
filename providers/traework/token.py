@@ -6,7 +6,7 @@ import os
 import time
 import httpx
 
-from tls_context import TLS_CONTEXT
+import http_pool
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -232,7 +232,7 @@ async def refresh_account(account: dict) -> dict:
     }
     url = f"{_host(account)}{EXCHANGE_PATH}"
     try:
-        async with httpx.AsyncClient(verify=TLS_CONTEXT, timeout=30.0) as client:
+        async with http_pool.async_client(timeout=30.0, client_cls=httpx.AsyncClient) as client:
             response = await client.post(url, headers=oauth_headers(access), json=body)
     except (httpx.HTTPError, TimeoutError):
         raise TraeWorkAuthError(
